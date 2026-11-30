@@ -1,0 +1,2300 @@
+import React, {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  exportPngSnapshot,
+  exportSceneToGLB,
+  exportSceneToOBJ,
+  exportSceneToSTL,
+} from '../engine/exporters';
+import { buildSceneObject } from '../engine/geometryBuilder';
+import { applySculptStrokeOnGeometry } from '../engine/meshOps';
+import {
+  buildTerrainGroup,
+  computeSolarState,
+  createSkyDomeMesh,
+  createSunGizmoGroup,
+  updateSkyDome,
+  updateSunGizmo,
+  updateWaterWaves,
+} from '../engine/terrainEngine';
+import {
+  CadLayer,
+  CadSettings,
+  CameraPreset,
+  CustomMeshPayload,
+  DraftTool,
+  EditSubMode,
+  MeasurementLine,
+  SceneObjectData,
+  SceneStats,
+  SculptBrush,
+  ShadingMode,
+  SunSimulationConfig,
+  TerrainConfig,
+  TransformTool,
+  Vec3Tuple,
+  WorkspaceMode,
+} from '../types/cad';
+
+export interface ViewportHandle {
+  exportOBJ: () => void;
+  exportSTL: () => void;
+  exportGLB: () => Promise<void>;
+  exportPNG: () => void;
+  setCameraPreset: (preset: CameraPreset) => void;
+  focusSelected: () => void;
+  finishDraftPolyline: () => void;
+  cancelDraft: () => void;
+}
+
+export interface DraftHudInfo {
+  cursor: Vec3Tuple | null;
+  pointsCount: number;
+  segmentLength: number | null;
+  segmentAngleDeg: number | null;
+  osnapActive: boolean;
+}
+
+export interface ProjectedMeasurement {
+  id: string;
+  x: number;
+  y: number;
+  visible: boolean;
+  distance: number;
+  dx: number;
+  dy: number;
+  dz: number;
+}
+
+interface ViewportCanvasProps {
+  objects: SceneObjectData[];
+  layers: CadLayer[];
+  selectedId: string | null;
+  workspaceMode: WorkspaceMode;
+  transformTool: TransformTool;
+  editSubMode: EditSubMode;
+  sculptBrush: SculptBrush;
+  sculptRadius: number;
+  sculptStrength: number;
+  draftTool: DraftTool;
+  shadingMode: ShadingMode;
+  cadSettings: CadSettings;
+  terrainConfig: TerrainConfig;
+  sunConfig: SunSimulationConfig;
+  measurements: MeasurementLine[];
+  selectedVertexIndex: number | null;
+  selectedFaceIndex: number | null;
+  onSelectObject: (id: string | null) => void;
+  onSelectVertex: (index: number | null) => void;
+  onSelectFace: (faceIndex: number | null) => void;
+  onCommitTransform: (
+    id: string,
+    pos: Vec3Tuple,
+    rot: Vec3Tuple,
+    scale: Vec3Tuple,
+  ) => void;
+  onCommitVertexEdit: (id: string, customMesh: CustomMeshPayload) => void;
+  onCompleteDraftWall: (
+    start: Vec3Tuple,
+    end: Vec3Tuple,
+    isWindowWall?: boolean,
+  ) => void;
+  onCompleteDraftRect: (start: Vec3Tuple, end: Vec3Tuple) => void;
+  onCompleteDraftCircle: (center: Vec3Tuple, radius: number) => void;
+  onCompleteDraftPolyline: (points: Array<{ x: number; z: number }>) => void;
+  onCompleteDraftArc: (p0: Vec3Tuple, p1: Vec3Tuple, p2: Vec3Tuple) => void;
+  onAddMeasurement: (start: Vec3Tuple, end: Vec3Tuple) => void;
+  onDraftHudUpdate: (info: DraftHudInfo) => void;
+  onStatsUpdate: (stats: SceneStats) => void;
+  onAdvanceSunTime: (dtHours: number) => void;
+}
+
+const _vec3A = new THREE.Vector3();
+const _vec3B = new THREE.Vector3();
+const _vec3C = new THREE.Vector3();
+const _pointer = new THREE.Vector2();
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+function detectSoftwareGl(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+function disposeObjectTree(obj: THREE.Object3D) {
+  obj.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (mesh.geometry) mesh.geometry.dispose();
+    if (mesh.material) {
+      if (Array.isArray(mesh.material)) {
+        mesh.material.forEach((m) => {
+          if (m && !m.userData?.sharedMaterial) m.dispose();
+        });
+      } else if (!mesh.material.userData?.sharedMaterial) {
+        mesh.material.dispose();
+      }
+    }
+  });
+}
+
+export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
+  function ViewportCanvas(props, ref) {
+    const mountRef = useRef<HTMLDivElement>(null);
+    const [contextLost, setContextLost] = useState(false);
+    const [projectedMeasures, setProjectedMeasures] = useState<
+      ProjectedMeasurement[]
+    >([]);
+
+    const propsRef = useRef(props);
+    propsRef.current = props;
+
+    const engineRef = useRef<{
+      renderer: THREE.WebGLRenderer;
+      scene: THREE.Scene;
+      perspCam: THREE.PerspectiveCamera;
+      orthoCam: THREE.OrthographicCamera;
+      activeCam: THREE.PerspectiveCamera | THREE.OrthographicCamera;
+      quadTopCam: THREE.OrthographicCamera;
+      quadFrontCam: THREE.OrthographicCamera;
+      quadRightCam: THREE.OrthographicCamera;
+      keyLight: THREE.DirectionalLight;
+      hemiLight: THREE.HemisphereLight;
+      skyDome: THREE.Mesh;
+      sunGizmo: ReturnType<typeof createSunGizmoGroup>;
+      interiorLightsGroup: THREE.Group;
+      controls: OrbitControls;
+      transformControls: TransformControls;
+      sceneContentGroup: THREE.Group;
+      terrainContainer: THREE.Group;
+      waterMesh: THREE.Mesh | null;
+      gridGroup: THREE.Group;
+      axesGroup: THREE.Group;
+      draftPreviewGroup: THREE.Group;
+      measureGroup: THREE.Group;
+      editHandlesGroup: THREE.Group;
+      sectionHelperGroup: THREE.Group;
+      sculptRing: THREE.Mesh;
+      vertexGizmoAnchor: THREE.Object3D;
+      objectMap: Map<string, THREE.Group>;
+      osnapPoints: THREE.Vector3[];
+      isSoftwareGl: boolean;
+      maxAnisotropy: number;
+      requestRender: () => void;
+      startSimLoopIfNeeded: () => void;
+      rebuildObjects: () => void;
+      updateSelectionAndGizmo: () => void;
+      updateSectionHelper: () => void;
+      rebuildTerrain: () => void;
+      rebuildEditHandles: () => void;
+      rebuildMeasurements: () => void;
+      updateEnvironmentAndSection: () => void;
+      animateCameraTo: (pos: THREE.Vector3, target: THREE.Vector3) => void;
+      draftPoints: THREE.Vector3[];
+      measureStart: THREE.Vector3 | null;
+      hoverPoint: THREE.Vector3 | null;
+      osnapHit: THREE.Vector3 | null;
+      rebuildDraftPreview: () => void;
+      clearDraft: () => void;
+      finishPolyline: () => void;
+    } | null>(null);
+
+    useEffect(() => {
+      const container = mountRef.current;
+      if (!container) return;
+
+      const isSoftwareGl = detectSoftwareGl();
+      const width = container.clientWidth || window.innerWidth;
+      const height = container.clientHeight || window.innerHeight;
+
+      const renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.06;
+      renderer.localClippingEnabled =
+        propsRef.current.cadSettings.sectionAxis !== 'none';
+      renderer.setPixelRatio(
+        isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5),
+      );
+      renderer.setSize(width, height);
+      renderer.shadowMap.enabled = !isSoftwareGl;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
+
+      const maxAnisotropy = Math.min(
+        8,
+        renderer.capabilities.getMaxAnisotropy(),
+      );
+
+      container.appendChild(renderer.domElement);
+
+      const handleContextLost = (e: Event) => {
+        e.preventDefault();
+        setContextLost(true);
+      };
+      const handleContextRestored = () => {
+        setContextLost(false);
+        requestRender();
+      };
+      renderer.domElement.addEventListener(
+        'webglcontextlost',
+        handleContextLost,
+      );
+      renderer.domElement.addEventListener(
+        'webglcontextrestored',
+        handleContextRestored,
+      );
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x1d1d1d);
+      const sceneFog = new THREE.FogExp2(0x1d1d1d, 0.0048);
+      scene.fog = sceneFog;
+
+      const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      const envTex = pmremGenerator.fromScene(
+        new RoomEnvironment(),
+        0.04,
+      ).texture;
+      scene.environment = envTex;
+      pmremGenerator.dispose();
+
+      const hemiLight = new THREE.HemisphereLight(0xd6d2ca, 0x34322e, 0.78);
+      scene.add(hemiLight);
+
+      const keyLight = new THREE.DirectionalLight(0xfff1dc, 2.2);
+      keyLight.position.set(16, 24, 15);
+      keyLight.castShadow = !isSoftwareGl;
+      keyLight.shadow.mapSize.width = 1024;
+      keyLight.shadow.mapSize.height = 1024;
+      keyLight.shadow.camera.near = 1;
+      keyLight.shadow.camera.far = 92;
+      const d = 26;
+      keyLight.shadow.camera.left = -d;
+      keyLight.shadow.camera.right = d;
+      keyLight.shadow.camera.top = d;
+      keyLight.shadow.camera.bottom = -d;
+      keyLight.shadow.bias = -0.0005;
+      keyLight.shadow.normalBias = 0.02;
+      keyLight.shadow.radius = 2.5;
+      scene.add(keyLight);
+
+      const rimLight = new THREE.DirectionalLight(0xd4d0c8, 0.55);
+      rimLight.position.set(-16, 12, -16);
+      scene.add(rimLight);
+
+      const skyDome = createSkyDomeMesh();
+      scene.add(skyDome);
+
+      const sunGizmo = createSunGizmoGroup();
+      scene.add(sunGizmo.group);
+
+      const interiorLightsGroup = new THREE.Group();
+      scene.add(interiorLightsGroup);
+
+      const shadowGround = new THREE.Mesh(
+        new THREE.PlaneGeometry(100, 100),
+        new THREE.ShadowMaterial({ opacity: 0.34 }),
+      );
+      shadowGround.rotation.x = -Math.PI / 2;
+      shadowGround.position.y = -0.008;
+      shadowGround.receiveShadow = true;
+      scene.add(shadowGround);
+
+      // Blender-style neutral dark grid (zero blue)
+      const gridGroup = new THREE.Group();
+      const majorGrid = new THREE.GridHelper(64, 64, 0x3d3d3d, 0x2a2a2a);
+      const minorGrid = new THREE.GridHelper(28, 112, 0x303030, 0x242424);
+      minorGrid.position.y = -0.002;
+      [majorGrid, minorGrid].forEach((g) => {
+        const mats = Array.isArray(g.material) ? g.material : [g.material];
+        mats.forEach((m) => {
+          m.polygonOffset = true;
+          m.polygonOffsetFactor = 1;
+          m.polygonOffsetUnits = 1;
+        });
+      });
+      gridGroup.add(minorGrid);
+      gridGroup.add(majorGrid);
+      scene.add(gridGroup);
+
+      // Clean muted X (red), Y (green), Z (warm stone) axis lines
+      const axesGroup = new THREE.Group();
+      const makeAxisLine = (
+        from: [number, number, number],
+        to: [number, number, number],
+        color: number,
+      ) => {
+        const geo = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(...from),
+          new THREE.Vector3(...to),
+        ]);
+        return new THREE.Line(
+          geo,
+          new THREE.LineBasicMaterial({
+            color,
+            transparent: true,
+            opacity: 0.72,
+          }),
+        );
+      };
+      axesGroup.add(makeAxisLine([-32, 0.005, 0], [32, 0.005, 0], 0xd9534f));
+      axesGroup.add(makeAxisLine([0, 0.005, -32], [0, 0.005, 32], 0xa3a3a3));
+      axesGroup.add(makeAxisLine([0, 0, 0], [0, 6, 0], 0x5cb85c));
+      scene.add(axesGroup);
+
+      const terrainContainer = new THREE.Group();
+      scene.add(terrainContainer);
+
+      const sceneContentGroup = new THREE.Group();
+      scene.add(sceneContentGroup);
+
+      const draftPreviewGroup = new THREE.Group();
+      scene.add(draftPreviewGroup);
+
+      const measureGroup = new THREE.Group();
+      scene.add(measureGroup);
+
+      const editHandlesGroup = new THREE.Group();
+      scene.add(editHandlesGroup);
+
+      const sectionHelperGroup = new THREE.Group();
+      scene.add(sectionHelperGroup);
+
+      const sculptRing = new THREE.Mesh(
+        new THREE.RingGeometry(0.92, 1.0, 28),
+        new THREE.MeshBasicMaterial({
+          color: 0xe87d24,
+          side: THREE.DoubleSide,
+          depthTest: false,
+        }),
+      );
+      sculptRing.visible = false;
+      sculptRing.renderOrder = 10;
+      scene.add(sculptRing);
+
+      const vertexGizmoAnchor = new THREE.Object3D();
+      scene.add(vertexGizmoAnchor);
+
+      const aspect = width / height;
+      const perspCam = new THREE.PerspectiveCamera(45, aspect, 0.15, 360);
+      perspCam.position.set(22, 13.5, 24);
+
+      const frustum = 18;
+      const orthoCam = new THREE.OrthographicCamera(
+        (-frustum * aspect) / 2,
+        (frustum * aspect) / 2,
+        frustum / 2,
+        -frustum / 2,
+        0.1,
+        360,
+      );
+      orthoCam.position.copy(perspCam.position);
+
+      const quadFrustum = 20;
+      const quadTopCam = new THREE.OrthographicCamera(
+        (-quadFrustum * aspect) / 2,
+        (quadFrustum * aspect) / 2,
+        quadFrustum / 2,
+        -quadFrustum / 2,
+        0.1,
+        360,
+      );
+      quadTopCam.position.set(0, 32, 0.01);
+      quadTopCam.lookAt(0, 0, 0);
+
+      const quadFrontCam = new THREE.OrthographicCamera(
+        (-quadFrustum * aspect) / 2,
+        (quadFrustum * aspect) / 2,
+        quadFrustum / 2,
+        -quadFrustum / 2,
+        0.1,
+        360,
+      );
+      quadFrontCam.position.set(0, 4.5, 30);
+      quadFrontCam.lookAt(0, 4.0, 0);
+
+      const quadRightCam = new THREE.OrthographicCamera(
+        (-quadFrustum * aspect) / 2,
+        (quadFrustum * aspect) / 2,
+        quadFrustum / 2,
+        -quadFrustum / 2,
+        0.1,
+        360,
+      );
+      quadRightCam.position.set(30, 4.5, 0);
+      quadRightCam.lookAt(0, 4.0, 0);
+
+      let activeCam: THREE.PerspectiveCamera | THREE.OrthographicCamera =
+        propsRef.current.cadSettings.orthographic ? orthoCam : perspCam;
+
+      const controls = new OrbitControls(activeCam, renderer.domElement);
+      controls.enableDamping = !isSoftwareGl;
+      controls.dampingFactor = 0.08;
+      controls.maxDistance = 140;
+      controls.minDistance = 1.2;
+      controls.maxPolarAngle = Math.PI * 0.495;
+      controls.target.set(0, 3.2, 0);
+      controls.touches = {
+        ONE: THREE.TOUCH.ROTATE,
+        TWO: THREE.TOUCH.DOLLY_PAN,
+      };
+
+      const transformControls = new TransformControls(
+        activeCam,
+        renderer.domElement,
+      );
+      transformControls.setSize(0.85);
+      const gizmoHelper = transformControls.getHelper();
+      scene.add(gizmoHelper);
+
+      let frameId = 0;
+      let simFrameId = 0;
+      let simLoopRunning = false;
+      let renderBusy = false;
+      let renderDirty = false;
+      let lastTime = performance.now();
+      let simElapsed = 0;
+      let simLastTick = performance.now();
+
+      let camAnimActive = false;
+      const camTargetPos = new THREE.Vector3();
+      const camTargetLook = new THREE.Vector3();
+
+      function afterDraw(cb: () => void) {
+        const gl = renderer.getContext() as WebGL2RenderingContext;
+        if (!gl || typeof gl.fenceSync !== 'function') {
+          frameId = window.setTimeout(cb, 80);
+          return;
+        }
+        const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!sync) {
+          frameId = window.setTimeout(cb, 80);
+          return;
+        }
+        gl.flush();
+        const poll = () => {
+          const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+          if (state === gl.UNSIGNALED) {
+            frameId = window.setTimeout(poll, 5);
+          } else {
+            gl.deleteSync(sync);
+            frameId = window.setTimeout(cb, 80);
+          }
+        };
+        frameId = window.setTimeout(poll, 5);
+      }
+
+      const updateProjectedMeasurements = () => {
+        const { measurements, cadSettings } = propsRef.current;
+        if (measurements.length === 0 || cadSettings.quadView) {
+          setProjectedMeasures((prev) => (prev.length === 0 ? prev : []));
+          return;
+        }
+        const cw = container.clientWidth || width;
+        const ch = container.clientHeight || height;
+        const next: ProjectedMeasurement[] = measurements.map((m) => {
+          _vec3A.set(
+            (m.start.x + m.end.x) * 0.5,
+            (m.start.y + m.end.y) * 0.5 + 0.18,
+            (m.start.z + m.end.z) * 0.5,
+          );
+          _vec3A.project(activeCam);
+          const visible = _vec3A.z < 1 && _vec3A.z > -1;
+          const x = ((_vec3A.x + 1) / 2) * cw;
+          const y = ((-_vec3A.y + 1) / 2) * ch;
+          const dx = Math.abs(m.end.x - m.start.x);
+          const dy = Math.abs(m.end.y - m.start.y);
+          const dz = Math.abs(m.end.z - m.start.z);
+          const distance = Math.hypot(dx, dy, dz);
+          return { id: m.id, x, y, visible, distance, dx, dy, dz };
+        });
+        setProjectedMeasures(next);
+      };
+
+      const renderScene = () => {
+        const cw = container.clientWidth || width;
+        const ch = container.clientHeight || height;
+        const { quadView } = propsRef.current.cadSettings;
+
+        if (sunGizmo.group.visible) {
+          sunGizmo.orbGroup.lookAt(activeCam.position);
+        }
+
+        if (!quadView) {
+          renderer.setScissorTest(false);
+          renderer.setViewport(0, 0, cw, ch);
+          renderer.render(scene, activeCam);
+          return;
+        }
+
+        const hw = Math.floor(cw / 2);
+        const hh = Math.floor(ch / 2);
+        const wasGizmoVisible = gizmoHelper.visible;
+        renderer.setScissorTest(true);
+
+        gizmoHelper.visible = false;
+        renderer.setViewport(0, hh, hw, ch - hh);
+        renderer.setScissor(0, hh, hw, ch - hh);
+        renderer.render(scene, quadTopCam);
+
+        renderer.setViewport(0, 0, hw, hh);
+        renderer.setScissor(0, 0, hw, hh);
+        renderer.render(scene, quadFrontCam);
+
+        renderer.setViewport(hw, 0, cw - hw, hh);
+        renderer.setScissor(hw, 0, cw - hw, hh);
+        renderer.render(scene, quadRightCam);
+
+        gizmoHelper.visible = wasGizmoVisible;
+        renderer.setViewport(hw, hh, cw - hw, ch - hh);
+        renderer.setScissor(hw, hh, cw - hw, ch - hh);
+        renderer.render(scene, activeCam);
+
+        renderer.setScissorTest(false);
+      };
+
+      let pendingDrawCallSync = false;
+      let lastStatsSummary = { objects: 0, vertices: 0, triangles: 0 };
+
+      const requestRender = () => {
+        if (simLoopRunning) return;
+        if (renderBusy) {
+          renderDirty = true;
+          return;
+        }
+        renderBusy = true;
+        frameId = requestAnimationFrame((now) => {
+          renderDirty = false;
+          const dt = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
+          lastTime = now;
+
+          let keepAnimating = false;
+          if (camAnimActive) {
+            const lambda = isSoftwareGl ? 24 : 9;
+            activeCam.position.x = THREE.MathUtils.damp(
+              activeCam.position.x,
+              camTargetPos.x,
+              lambda,
+              dt,
+            );
+            activeCam.position.y = THREE.MathUtils.damp(
+              activeCam.position.y,
+              camTargetPos.y,
+              lambda,
+              dt,
+            );
+            activeCam.position.z = THREE.MathUtils.damp(
+              activeCam.position.z,
+              camTargetPos.z,
+              lambda,
+              dt,
+            );
+            controls.target.x = THREE.MathUtils.damp(
+              controls.target.x,
+              camTargetLook.x,
+              lambda,
+              dt,
+            );
+            controls.target.y = THREE.MathUtils.damp(
+              controls.target.y,
+              camTargetLook.y,
+              lambda,
+              dt,
+            );
+            controls.target.z = THREE.MathUtils.damp(
+              controls.target.z,
+              camTargetLook.z,
+              lambda,
+              dt,
+            );
+            if (
+              activeCam.position.distanceTo(camTargetPos) < 0.02 &&
+              controls.target.distanceTo(camTargetLook) < 0.02
+            ) {
+              activeCam.position.copy(camTargetPos);
+              controls.target.copy(camTargetLook);
+              camAnimActive = false;
+            } else {
+              keepAnimating = true;
+            }
+          }
+
+          const controlsMoved = controls.update();
+          if (controlsMoved && !isSoftwareGl) {
+            keepAnimating = true;
+          }
+
+          renderScene();
+          if (pendingDrawCallSync) {
+            pendingDrawCallSync = false;
+            propsRef.current.onStatsUpdate({
+              ...lastStatsSummary,
+              drawCalls: renderer.info.render.calls,
+              isSoftwareGl,
+            });
+          }
+          if (propsRef.current.measurements.length > 0) {
+            updateProjectedMeasurements();
+          }
+
+          const done = () => {
+            renderBusy = false;
+            if (renderDirty || keepAnimating) {
+              requestRender();
+            }
+          };
+          if (isSoftwareGl) afterDraw(done);
+          else done();
+        });
+      };
+
+      let waterMeshRef: THREE.Mesh | null = null;
+
+      const simTick = () => {
+        const { sunConfig, terrainConfig, onAdvanceSunTime } = propsRef.current;
+        const needSim =
+          sunConfig.playing ||
+          (terrainConfig.enabled && terrainConfig.waterEnabled);
+
+        if (!needSim) {
+          simLoopRunning = false;
+          requestRender();
+          return;
+        }
+
+        const now = performance.now();
+        const dt = Math.min(0.15, Math.max(0.001, (now - simLastTick) / 1000));
+        simLastTick = now;
+        simElapsed += dt;
+
+        if (sunConfig.playing) {
+          onAdvanceSunTime(dt * sunConfig.speed);
+        }
+
+        if (waterMeshRef && terrainConfig.enabled && terrainConfig.waterEnabled) {
+          updateWaterWaves(waterMeshRef, simElapsed);
+        }
+
+        controls.update();
+        renderScene();
+        updateProjectedMeasurements();
+
+        if (isSoftwareGl) {
+          const gl = renderer.getContext() as WebGL2RenderingContext;
+          const sync = gl?.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+          if (sync) {
+            gl.flush();
+            const poll = () => {
+              const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+              if (state === gl.UNSIGNALED) {
+                simFrameId = window.setTimeout(poll, 5);
+              } else {
+                gl.deleteSync(sync);
+                simFrameId = window.setTimeout(simTick, 80);
+              }
+            };
+            simFrameId = window.setTimeout(poll, 5);
+          } else {
+            simFrameId = window.setTimeout(simTick, 80);
+          }
+        } else {
+          simFrameId = requestAnimationFrame(simTick);
+        }
+      };
+
+      const startSimLoopIfNeeded = () => {
+        const { sunConfig, terrainConfig } = propsRef.current;
+        const needSim =
+          sunConfig.playing ||
+          (terrainConfig.enabled && terrainConfig.waterEnabled);
+        if (needSim && !simLoopRunning) {
+          simLoopRunning = true;
+          simLastTick = performance.now();
+          if (isSoftwareGl) {
+            simFrameId = window.setTimeout(simTick, 40);
+          } else {
+            simFrameId = requestAnimationFrame(simTick);
+          }
+        } else if (!needSim && simLoopRunning) {
+          simLoopRunning = false;
+          cancelAnimationFrame(simFrameId);
+          clearTimeout(simFrameId);
+        }
+      };
+
+      const animateCameraTo = (pos: THREE.Vector3, target: THREE.Vector3) => {
+        camTargetPos.copy(pos);
+        camTargetLook.copy(target);
+        camAnimActive = true;
+        requestRender();
+      };
+
+      controls.addEventListener('start', () => {
+        camAnimActive = false;
+      });
+      controls.addEventListener('change', requestRender);
+
+      const objectMap = new Map<string, THREE.Group>();
+      const osnapPoints: THREE.Vector3[] = [];
+      let isDraggingGizmo = false;
+
+      transformControls.addEventListener('dragging-changed', (event) => {
+        const dragging = Boolean(event.value);
+        isDraggingGizmo = dragging;
+        controls.enabled = !dragging;
+
+        if (!dragging) {
+          const {
+            workspaceMode,
+            editSubMode,
+            selectedId,
+            selectedVertexIndex,
+            objects,
+            onCommitTransform,
+            onCommitVertexEdit,
+          } = propsRef.current;
+
+          if (workspaceMode === 'object' && selectedId) {
+            const grp = objectMap.get(selectedId);
+            if (grp) {
+              onCommitTransform(
+                selectedId,
+                { x: grp.position.x, y: grp.position.y, z: grp.position.z },
+                { x: grp.rotation.x, y: grp.rotation.y, z: grp.rotation.z },
+                { x: grp.scale.x, y: grp.scale.y, z: grp.scale.z },
+              );
+            }
+          } else if (
+            workspaceMode === 'edit' &&
+            editSubMode === 'vertex' &&
+            selectedId &&
+            selectedVertexIndex !== null
+          ) {
+            const objData = objects.find((o) => o.id === selectedId);
+            const grp = objectMap.get(selectedId);
+            if (objData?.customMesh && grp) {
+              let targetMesh: THREE.Mesh | null = null;
+              grp.traverse((ch) => {
+                if (!targetMesh && (ch as THREE.Mesh).isMesh) {
+                  targetMesh = ch as THREE.Mesh;
+                }
+              });
+              if (targetMesh) {
+                const posAttr = (
+                  targetMesh as THREE.Mesh
+                ).geometry.getAttribute('position');
+                const normAttr = (
+                  targetMesh as THREE.Mesh
+                ).geometry.getAttribute('normal');
+                onCommitVertexEdit(selectedId, {
+                  ...objData.customMesh,
+                  positions: Array.from(posAttr.array as Float32Array),
+                  normals: normAttr
+                    ? Array.from(normAttr.array as Float32Array)
+                    : undefined,
+                });
+              }
+            }
+          }
+        }
+      });
+
+      transformControls.addEventListener('change', () => {
+        const { workspaceMode, editSubMode, selectedId, selectedVertexIndex } =
+          propsRef.current;
+        if (
+          isDraggingGizmo &&
+          workspaceMode === 'edit' &&
+          editSubMode === 'vertex' &&
+          selectedId &&
+          selectedVertexIndex !== null
+        ) {
+          const grp = objectMap.get(selectedId);
+          if (grp) {
+            let targetMesh: THREE.Mesh | null = null;
+            grp.traverse((ch) => {
+              if (!targetMesh && (ch as THREE.Mesh).isMesh) {
+                targetMesh = ch as THREE.Mesh;
+              }
+            });
+            if (targetMesh) {
+              grp.updateMatrixWorld(true);
+              _vec3A.copy(vertexGizmoAnchor.position);
+              grp.worldToLocal(_vec3A);
+              const posAttr = (
+                targetMesh as THREE.Mesh
+              ).geometry.getAttribute('position');
+              posAttr.setXYZ(
+                selectedVertexIndex,
+                _vec3A.x,
+                _vec3A.y,
+                _vec3A.z,
+              );
+              posAttr.needsUpdate = true;
+              (targetMesh as THREE.Mesh).geometry.computeVertexNormals();
+              (targetMesh as THREE.Mesh).geometry.computeBoundingSphere();
+              const handle = editHandlesGroup.children[selectedVertexIndex];
+              if (handle) {
+                handle.position.copy(vertexGizmoAnchor.position);
+              }
+            }
+          }
+        }
+        if (isDraggingGizmo) {
+          renderer.shadowMap.needsUpdate = true;
+        }
+        requestRender();
+      });
+
+      const getActiveClippingPlanes = (): THREE.Plane[] => {
+        const { sectionAxis, sectionOffset } = propsRef.current.cadSettings;
+        if (sectionAxis === 'none') return [];
+        if (sectionAxis === 'y')
+          return [new THREE.Plane(new THREE.Vector3(0, -1, 0), sectionOffset)];
+        if (sectionAxis === 'x')
+          return [new THREE.Plane(new THREE.Vector3(-1, 0, 0), sectionOffset)];
+        return [new THREE.Plane(new THREE.Vector3(0, 0, -1), sectionOffset)];
+      };
+
+      const materialPool = new Map<string, THREE.Material>();
+      let activeSelectionEdges: Array<{
+        parent: THREE.Object3D;
+        lines: THREE.LineSegments;
+      }> = [];
+
+      const updateEnvironmentAndSection = () => {
+        const { sunConfig } = propsRef.current;
+        const solar = computeSolarState(sunConfig);
+
+        renderer.toneMappingExposure = sunConfig.exposure;
+        scene.environmentIntensity = sunConfig.envIntensity;
+
+        keyLight.position.copy(solar.position);
+        keyLight.color.copy(solar.sunColor);
+        keyLight.intensity = solar.sunIntensity;
+        keyLight.castShadow = !isSoftwareGl && sunConfig.shadowsEnabled;
+        keyLight.shadow.radius = sunConfig.shadowSoftness;
+
+        hemiLight.color.copy(solar.skyColor);
+        hemiLight.groundColor.copy(solar.groundBounceColor);
+        hemiLight.intensity = solar.hemiIntensity;
+
+        scene.background = solar.backgroundColor;
+        sceneFog.color.copy(solar.backgroundColor);
+
+        updateSkyDome(skyDome, solar, sunConfig.skyAtmosphere);
+        updateSunGizmo(sunGizmo, sunConfig, solar, activeCam.position);
+
+        // Scale warm practical indoor PointLights cleanly with time-of-day & user slider
+        const duskBoost = THREE.MathUtils.lerp(1.5, 0.75, solar.dayFactor);
+        const practicalIntensity =
+          6.5 * sunConfig.interiorLightIntensity * duskBoost;
+        for (const light of interiorLightsGroup.children) {
+          if ((light as THREE.PointLight).isPointLight) {
+            (light as THREE.PointLight).intensity = practicalIntensity;
+          }
+        }
+
+        renderer.shadowMap.needsUpdate = true;
+        requestRender();
+      };
+
+      const updateSectionHelper = () => {
+        const { cadSettings } = propsRef.current;
+        renderer.localClippingEnabled = cadSettings.sectionAxis !== 'none';
+
+        while (sectionHelperGroup.children.length > 0) {
+          const ch = sectionHelperGroup.children[0];
+          sectionHelperGroup.remove(ch);
+          disposeObjectTree(ch);
+        }
+
+        if (cadSettings.sectionAxis !== 'none') {
+          const planeGeo = new THREE.PlaneGeometry(22, 22);
+          const edges = new THREE.EdgesGeometry(planeGeo);
+          const outline = new THREE.LineSegments(
+            edges,
+            new THREE.LineBasicMaterial({ color: 0xe87d24 }),
+          );
+          const fill = new THREE.Mesh(
+            planeGeo,
+            new THREE.MeshBasicMaterial({
+              color: 0xe87d24,
+              transparent: true,
+              opacity: 0.05,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            }),
+          );
+          const grp = new THREE.Group();
+          grp.add(fill);
+          grp.add(outline);
+          if (cadSettings.sectionAxis === 'y') {
+            grp.rotation.x = -Math.PI / 2;
+            grp.position.y = cadSettings.sectionOffset;
+          } else if (cadSettings.sectionAxis === 'x') {
+            grp.rotation.y = Math.PI / 2;
+            grp.position.x = cadSettings.sectionOffset;
+            grp.position.y = 4;
+          } else {
+            grp.position.z = cadSettings.sectionOffset;
+            grp.position.y = 4;
+          }
+          sectionHelperGroup.add(grp);
+        }
+        requestRender();
+      };
+
+      const rebuildTerrain = () => {
+        while (terrainContainer.children.length > 0) {
+          const ch = terrainContainer.children[0];
+          terrainContainer.remove(ch);
+          disposeObjectTree(ch);
+        }
+        waterMeshRef = null;
+
+        const clippingPlanes = getActiveClippingPlanes();
+        const { group, waterMesh } = buildTerrainGroup(
+          propsRef.current.terrainConfig,
+          clippingPlanes,
+          isSoftwareGl,
+        );
+        terrainContainer.add(group);
+        waterMeshRef = waterMesh;
+        if (engineRef.current) {
+          engineRef.current.waterMesh = waterMesh;
+        }
+        renderer.shadowMap.needsUpdate = true;
+        requestRender();
+      };
+
+      const clearSelectionEdges = () => {
+        for (const item of activeSelectionEdges) {
+          item.parent.remove(item.lines);
+          item.lines.geometry.dispose();
+          (item.lines.material as THREE.Material).dispose();
+        }
+        activeSelectionEdges = [];
+      };
+
+      const updateSelectionAndGizmo = () => {
+        const {
+          objects,
+          layers,
+          selectedId,
+          shadingMode,
+          workspaceMode,
+          transformTool,
+        } = propsRef.current;
+
+        clearSelectionEdges();
+        transformControls.detach();
+
+        if (!selectedId) {
+          requestRender();
+          return;
+        }
+
+        const objData = objects.find((o) => o.id === selectedId);
+        const grp = objectMap.get(selectedId);
+        if (!objData || !grp) {
+          requestRender();
+          return;
+        }
+
+        const layerInfo = layers.find((l) => l.id === objData.layer);
+        const layerVisible = layerInfo ? layerInfo.visible : true;
+        const layerLocked = layerInfo ? layerInfo.locked : false;
+
+        if (shadingMode !== 'technical' && shadingMode !== 'wireframe') {
+          const edgeMat = new THREE.LineBasicMaterial({
+            color: 0xe87d24,
+            transparent: true,
+            opacity: 0.92,
+          });
+          const pending: Array<{
+            parent: THREE.Object3D;
+            lines: THREE.LineSegments;
+          }> = [];
+          grp.traverse((child) => {
+            if (
+              (child as THREE.Mesh).isMesh &&
+              !child.userData?.isEdgeOverlay
+            ) {
+              const m = child as THREE.Mesh;
+              const edges = new THREE.EdgesGeometry(m.geometry, 24);
+              const lines = new THREE.LineSegments(edges, edgeMat);
+              lines.position.copy(m.position);
+              lines.rotation.copy(m.rotation);
+              lines.scale.copy(m.scale);
+              lines.userData.isEdgeOverlay = true;
+              if (m.parent) pending.push({ parent: m.parent, lines });
+            }
+          });
+          for (const item of pending) {
+            item.parent.add(item.lines);
+          }
+          activeSelectionEdges = pending;
+          if (pending.length === 0) edgeMat.dispose();
+        }
+
+        if (
+          !objData.locked &&
+          !layerLocked &&
+          objData.visible &&
+          layerVisible &&
+          workspaceMode === 'object' &&
+          transformTool !== 'select'
+        ) {
+          transformControls.setMode(transformTool);
+          transformControls.attach(grp);
+        }
+
+        requestRender();
+      };
+
+      const rebuildObjects = () => {
+        const { objects, layers, shadingMode } = propsRef.current;
+
+        const layerMap = new Map(layers.map((l) => [l.id, l]));
+        const clippingPlanes = getActiveClippingPlanes();
+
+        clearSelectionEdges();
+        transformControls.detach();
+        objectMap.forEach((grp) => {
+          sceneContentGroup.remove(grp);
+          disposeObjectTree(grp);
+        });
+        objectMap.clear();
+        osnapPoints.length = 0;
+
+        let totalVertices = 0;
+        let totalTriangles = 0;
+
+        for (const objData of objects) {
+          const layerInfo = layerMap.get(objData.layer);
+          const layerVisible = layerInfo ? layerInfo.visible : true;
+
+          const grp = buildSceneObject(
+            objData,
+            shadingMode,
+            false,
+            maxAnisotropy,
+            isSoftwareGl,
+            clippingPlanes,
+            layerVisible,
+            materialPool,
+          );
+
+          if (shadingMode === 'technical') {
+            const techEdgeMat = new THREE.LineBasicMaterial({
+              color: 0xa8a8a8,
+              transparent: true,
+              opacity: 0.65,
+            });
+            const edgeGroups: Array<{
+              parent: THREE.Object3D;
+              lines: THREE.LineSegments;
+            }> = [];
+            grp.traverse((child) => {
+              if ((child as THREE.Mesh).isMesh) {
+                const m = child as THREE.Mesh;
+                const edges = new THREE.EdgesGeometry(m.geometry, 20);
+                const lines = new THREE.LineSegments(edges, techEdgeMat);
+                lines.position.copy(m.position);
+                lines.rotation.copy(m.rotation);
+                lines.scale.copy(m.scale);
+                lines.userData.isEdgeOverlay = true;
+                if (m.parent) edgeGroups.push({ parent: m.parent, lines });
+              }
+            });
+            edgeGroups.forEach(({ parent, lines }) => parent.add(lines));
+          }
+
+          grp.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh) {
+              const g = (child as THREE.Mesh).geometry;
+              const posAttr = g.getAttribute('position');
+              if (posAttr) totalVertices += posAttr.count;
+              if (g.index) totalTriangles += g.index.count / 3;
+              else if (posAttr) totalTriangles += posAttr.count / 3;
+            }
+          });
+
+          sceneContentGroup.add(grp);
+          objectMap.set(objData.id, grp);
+
+          if (grp.visible) {
+            grp.updateMatrixWorld(true);
+            const box = new THREE.Box3().setFromObject(grp);
+            if (!box.isEmpty()) {
+              const min = box.min;
+              const max = box.max;
+              const midX = (min.x + max.x) * 0.5;
+              const midZ = (min.z + max.z) * 0.5;
+              osnapPoints.push(
+                new THREE.Vector3(min.x, min.y, min.z),
+                new THREE.Vector3(max.x, min.y, min.z),
+                new THREE.Vector3(max.x, min.y, max.z),
+                new THREE.Vector3(min.x, min.y, max.z),
+                new THREE.Vector3(midX, min.y, min.z),
+                new THREE.Vector3(midX, min.y, max.z),
+                new THREE.Vector3(min.x, min.y, midZ),
+                new THREE.Vector3(max.x, min.y, midZ),
+                new THREE.Vector3(midX, min.y, midZ),
+              );
+            }
+          }
+        }
+
+        // Rebuild shadowless practical interior PointLights (capped at 4 for peak FPS)
+        while (interiorLightsGroup.children.length > 0) {
+          const l = interiorLightsGroup.children[0];
+          interiorLightsGroup.remove(l);
+        }
+        const solar = computeSolarState(propsRef.current.sunConfig);
+        const duskBoost = THREE.MathUtils.lerp(1.5, 0.75, solar.dayFactor);
+        const practicalIntensity =
+          6.5 * propsRef.current.sunConfig.interiorLightIntensity * duskBoost;
+
+        sceneContentGroup.updateMatrixWorld(true);
+        let lightCount = 0;
+        sceneContentGroup.traverse((child) => {
+          if (lightCount >= 4) return;
+          if (child.userData?.practicalLightAnchor && child.visible) {
+            let vis = true;
+            let p: THREE.Object3D | null = child;
+            while (p) {
+              if (!p.visible) {
+                vis = false;
+                break;
+              }
+              p = p.parent;
+            }
+            if (!vis) return;
+            child.getWorldPosition(_vec3A);
+            const ptLight = new THREE.PointLight(
+              0xffcb88,
+              practicalIntensity,
+              (child.userData.practicalRange as number) || 14,
+              1.6,
+            );
+            ptLight.position.copy(_vec3A);
+            ptLight.castShadow = false;
+            interiorLightsGroup.add(ptLight);
+            lightCount += 1;
+          }
+        });
+
+        lastStatsSummary = {
+          objects: objects.length,
+          vertices: Math.round(totalVertices),
+          triangles: Math.round(totalTriangles),
+        };
+        pendingDrawCallSync = true;
+        renderer.shadowMap.needsUpdate = true;
+
+        updateSelectionAndGizmo();
+      };
+
+      const rebuildEditHandles = () => {
+        while (editHandlesGroup.children.length > 0) {
+          const ch = editHandlesGroup.children[0];
+          editHandlesGroup.remove(ch);
+          disposeObjectTree(ch);
+        }
+
+        const {
+          workspaceMode,
+          editSubMode,
+          selectedId,
+          selectedVertexIndex,
+          selectedFaceIndex,
+          objects,
+        } = propsRef.current;
+
+        if (workspaceMode !== 'edit' || !selectedId) return;
+        const objData = objects.find((o) => o.id === selectedId);
+        const grp = objectMap.get(selectedId);
+        if (!objData?.customMesh || !grp) return;
+
+        grp.updateMatrixWorld(true);
+        const positions = objData.customMesh.positions;
+        const indices = objData.customMesh.indices;
+
+        if (editSubMode === 'vertex') {
+          const vertCount = Math.min(800, Math.floor(positions.length / 3));
+          const handleGeo = new THREE.SphereGeometry(0.055, 8, 8);
+          for (let i = 0; i < vertCount; i++) {
+            _vec3A.set(
+              positions[i * 3],
+              positions[i * 3 + 1],
+              positions[i * 3 + 2],
+            );
+            _vec3A.applyMatrix4(grp.matrixWorld);
+            const isVertSelected = i === selectedVertexIndex;
+            const handleMat = new THREE.MeshBasicMaterial({
+              color: isVertSelected ? 0xe87d24 : 0xd4d4d4,
+            });
+            const handleMesh = new THREE.Mesh(handleGeo.clone(), handleMat);
+            handleMesh.position.copy(_vec3A);
+            handleMesh.userData.vertexIndex = i;
+            editHandlesGroup.add(handleMesh);
+
+            if (isVertSelected) {
+              vertexGizmoAnchor.position.copy(_vec3A);
+              transformControls.setMode('translate');
+              transformControls.attach(vertexGizmoAnchor);
+            }
+          }
+          handleGeo.dispose();
+        } else if (editSubMode === 'face' && selectedFaceIndex !== null) {
+          const triStart = selectedFaceIndex * 3;
+          const getV = (vi: number) =>
+            new THREE.Vector3(
+              positions[vi * 3],
+              positions[vi * 3 + 1],
+              positions[vi * 3 + 2],
+            ).applyMatrix4(grp.matrixWorld);
+
+          const i0 = indices ? indices[triStart] : triStart;
+          const i1 = indices ? indices[triStart + 1] : triStart + 1;
+          const i2 = indices ? indices[triStart + 2] : triStart + 2;
+
+          if (
+            i0 !== undefined &&
+            i1 !== undefined &&
+            i2 !== undefined &&
+            i2 * 3 + 2 < positions.length
+          ) {
+            const p0 = getV(i0);
+            const p1 = getV(i1);
+            const p2 = getV(i2);
+            const faceGeo = new THREE.BufferGeometry().setFromPoints([
+              p0,
+              p1,
+              p2,
+            ]);
+            faceGeo.computeVertexNormals();
+            const faceHighlight = new THREE.Mesh(
+              faceGeo,
+              new THREE.MeshBasicMaterial({
+                color: 0xe87d24,
+                transparent: true,
+                opacity: 0.55,
+                side: THREE.DoubleSide,
+                depthTest: false,
+              }),
+            );
+            faceHighlight.renderOrder = 8;
+            editHandlesGroup.add(faceHighlight);
+          }
+        }
+        requestRender();
+      };
+
+      const rebuildMeasurements = () => {
+        while (measureGroup.children.length > 0) {
+          const ch = measureGroup.children[0];
+          measureGroup.remove(ch);
+          disposeObjectTree(ch);
+        }
+
+        const { measurements } = propsRef.current;
+        for (const m of measurements) {
+          const p1 = new THREE.Vector3(m.start.x, m.start.y + 0.02, m.start.z);
+          const p2 = new THREE.Vector3(m.end.x, m.end.y + 0.02, m.end.z);
+          const line = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([p1, p2]),
+            new THREE.LineBasicMaterial({ color: 0xe87d24 }),
+          );
+          measureGroup.add(line);
+
+          for (const pt of [p1, p2]) {
+            const tick = new THREE.Mesh(
+              new THREE.SphereGeometry(0.06, 10, 10),
+              new THREE.MeshBasicMaterial({ color: 0xe87d24 }),
+            );
+            tick.position.copy(pt);
+            measureGroup.add(tick);
+          }
+        }
+        requestRender();
+      };
+
+      const draftPoints: THREE.Vector3[] = [];
+      let measureStart: THREE.Vector3 | null = null;
+      let hoverPoint: THREE.Vector3 | null = null;
+      let osnapHit: THREE.Vector3 | null = null;
+
+      const rebuildDraftPreview = () => {
+        while (draftPreviewGroup.children.length > 0) {
+          const ch = draftPreviewGroup.children[0];
+          draftPreviewGroup.remove(ch);
+          disposeObjectTree(ch);
+        }
+
+        const { workspaceMode, draftTool } = propsRef.current;
+
+        if (
+          osnapHit &&
+          (workspaceMode === 'draft' || workspaceMode === 'measure')
+        ) {
+          const snapBox = new THREE.Mesh(
+            new THREE.BoxGeometry(0.14, 0.14, 0.14),
+            new THREE.MeshBasicMaterial({
+              color: 0x4ade80,
+              wireframe: true,
+            }),
+          );
+          snapBox.position.copy(osnapHit).setY(osnapHit.y + 0.07);
+          draftPreviewGroup.add(snapBox);
+        }
+
+        if (workspaceMode === 'measure' && measureStart) {
+          const tick = new THREE.Mesh(
+            new THREE.SphereGeometry(0.07, 10, 10),
+            new THREE.MeshBasicMaterial({ color: 0xe87d24 }),
+          );
+          tick.position.copy(measureStart).setY(measureStart.y + 0.02);
+          draftPreviewGroup.add(tick);
+
+          if (hoverPoint) {
+            const p2 = hoverPoint.clone().setY(hoverPoint.y + 0.02);
+            const line = new THREE.Line(
+              new THREE.BufferGeometry().setFromPoints([
+                tick.position.clone(),
+                p2,
+              ]),
+              new THREE.LineBasicMaterial({ color: 0xe87d24 }),
+            );
+            draftPreviewGroup.add(line);
+          }
+          requestRender();
+          return;
+        }
+
+        if (workspaceMode !== 'draft') {
+          requestRender();
+          return;
+        }
+
+        if (hoverPoint) {
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.08, 0.13, 20),
+            new THREE.MeshBasicMaterial({
+              color: osnapHit ? 0x4ade80 : 0xe87d24,
+              side: THREE.DoubleSide,
+            }),
+          );
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.set(hoverPoint.x, 0.02, hoverPoint.z);
+          draftPreviewGroup.add(ring);
+        }
+
+        if (draftPoints.length > 0) {
+          const pts = draftPoints.map(
+            (pt) => new THREE.Vector3(pt.x, 0.03, pt.z),
+          );
+          if (hoverPoint) {
+            if (draftTool === 'rect' && draftPoints.length === 1) {
+              const p0 = draftPoints[0];
+              const p1 = hoverPoint;
+              pts.length = 0;
+              pts.push(
+                new THREE.Vector3(p0.x, 0.03, p0.z),
+                new THREE.Vector3(p1.x, 0.03, p0.z),
+                new THREE.Vector3(p1.x, 0.03, p1.z),
+                new THREE.Vector3(p0.x, 0.03, p1.z),
+                new THREE.Vector3(p0.x, 0.03, p0.z),
+              );
+            } else if (draftTool === 'circle' && draftPoints.length === 1) {
+              const r = Math.max(
+                0.15,
+                Math.hypot(
+                  hoverPoint.x - draftPoints[0].x,
+                  hoverPoint.z - draftPoints[0].z,
+                ),
+              );
+              pts.length = 0;
+              for (let i = 0; i <= 32; i++) {
+                const a = (i / 32) * Math.PI * 2;
+                pts.push(
+                  new THREE.Vector3(
+                    draftPoints[0].x + Math.cos(a) * r,
+                    0.03,
+                    draftPoints[0].z + Math.sin(a) * r,
+                  ),
+                );
+              }
+            } else if (draftTool === 'arc' && draftPoints.length === 2) {
+              const curve = new THREE.QuadraticBezierCurve3(
+                new THREE.Vector3(draftPoints[0].x, 0.03, draftPoints[0].z),
+                new THREE.Vector3(hoverPoint.x, 0.03, hoverPoint.z),
+                new THREE.Vector3(draftPoints[1].x, 0.03, draftPoints[1].z),
+              );
+              pts.length = 0;
+              pts.push(...curve.getPoints(16));
+            } else {
+              pts.push(new THREE.Vector3(hoverPoint.x, 0.03, hoverPoint.z));
+            }
+          }
+
+          if (pts.length >= 2) {
+            const previewLine = new THREE.Line(
+              new THREE.BufferGeometry().setFromPoints(pts),
+              new THREE.LineBasicMaterial({ color: 0xe5e5e5 }),
+            );
+            draftPreviewGroup.add(previewLine);
+          }
+
+          for (const p of draftPoints) {
+            const dot = new THREE.Mesh(
+              new THREE.SphereGeometry(0.065, 10, 10),
+              new THREE.MeshBasicMaterial({ color: 0xe87d24 }),
+            );
+            dot.position.set(p.x, 0.03, p.z);
+            draftPreviewGroup.add(dot);
+          }
+        }
+
+        requestRender();
+      };
+
+      const clearDraft = () => {
+        draftPoints.length = 0;
+        measureStart = null;
+        osnapHit = null;
+        rebuildDraftPreview();
+        propsRef.current.onDraftHudUpdate({
+          cursor: hoverPoint
+            ? { x: hoverPoint.x, y: 0, z: hoverPoint.z }
+            : null,
+          pointsCount: 0,
+          segmentLength: null,
+          segmentAngleDeg: null,
+          osnapActive: false,
+        });
+      };
+
+      const finishPolyline = () => {
+        if (draftPoints.length >= 3) {
+          propsRef.current.onCompleteDraftPolyline(
+            draftPoints.map((p) => ({ x: p.x, z: p.z })),
+          );
+        }
+        clearDraft();
+      };
+
+      const raycaster = new THREE.Raycaster();
+      let downPos = { x: 0, y: 0 };
+      let isSculpting = false;
+      let sculptDirty = false;
+      let lastSculptWorldPoint: THREE.Vector3 | null = null;
+
+      const getPointerNdc = (clientX: number, clientY: number) => {
+        const rect = renderer.domElement.getBoundingClientRect();
+        _pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        _pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      };
+
+      const snapValue = (v: number) => {
+        const { snapEnabled, gridSnap } = propsRef.current.cadSettings;
+        if (!snapEnabled || gridSnap <= 0) return Number(v.toFixed(3));
+        return Number((Math.round(v / gridSnap) * gridSnap).toFixed(3));
+      };
+
+      const applyOsnapOrGrid = (pt: THREE.Vector3): THREE.Vector3 => {
+        osnapHit = null;
+        if (propsRef.current.cadSettings.osnapEnabled) {
+          let bestDist = 0.45;
+          let best: THREE.Vector3 | null = null;
+          for (const candidate of osnapPoints) {
+            const dist = Math.hypot(candidate.x - pt.x, candidate.z - pt.z);
+            if (dist < bestDist) {
+              bestDist = dist;
+              best = candidate;
+            }
+          }
+          if (best) {
+            osnapHit = best.clone();
+            return best.clone();
+          }
+        }
+        return new THREE.Vector3(
+          snapValue(pt.x),
+          snapValue(pt.y),
+          snapValue(pt.z),
+        );
+      };
+
+      const getGroundHit = (
+        clientX: number,
+        clientY: number,
+      ): THREE.Vector3 | null => {
+        getPointerNdc(clientX, clientY);
+        raycaster.setFromCamera(_pointer, activeCam);
+        const hit = new THREE.Vector3();
+        if (raycaster.ray.intersectPlane(_groundPlane, hit)) {
+          hit.y = 0;
+          return applyOsnapOrGrid(hit);
+        }
+        return null;
+      };
+
+      const getSceneOrGroundHit = (
+        clientX: number,
+        clientY: number,
+      ): THREE.Vector3 | null => {
+        getPointerNdc(clientX, clientY);
+        raycaster.setFromCamera(_pointer, activeCam);
+        const hits = raycaster.intersectObjects(
+          sceneContentGroup.children,
+          true,
+        );
+        const valid = hits.find(
+          (h) => !(h.object as THREE.Line).userData?.isEdgeOverlay,
+        );
+        if (valid) {
+          return applyOsnapOrGrid(valid.point.clone());
+        }
+        return getGroundHit(clientX, clientY);
+      };
+
+      const getSelectedSculptMesh = (): {
+        grp: THREE.Group;
+        mesh: THREE.Mesh;
+      } | null => {
+        const { selectedId } = propsRef.current;
+        if (!selectedId) return null;
+        const grp = objectMap.get(selectedId);
+        if (!grp) return null;
+        let mesh: THREE.Mesh | null = null;
+        grp.traverse((ch) => {
+          if (!mesh && (ch as THREE.Mesh).isMesh) mesh = ch as THREE.Mesh;
+        });
+        return mesh ? { grp, mesh } : null;
+      };
+
+      let lastMoveRaycast = 0;
+      const onPointerMove = (e: PointerEvent) => {
+        const {
+          workspaceMode,
+          sculptBrush,
+          sculptRadius,
+          sculptStrength,
+        } = propsRef.current;
+
+        if (workspaceMode === 'sculpt') {
+          const target = getSelectedSculptMesh();
+          if (!target) {
+            sculptRing.visible = false;
+            return;
+          }
+          getPointerNdc(e.clientX, e.clientY);
+          raycaster.setFromCamera(_pointer, activeCam);
+          const hits = raycaster.intersectObject(target.mesh, false);
+          const hit = hits[0];
+          const face = hit?.face;
+          if (hit && face) {
+            const worldNorm = face.normal
+              .clone()
+              .transformDirection(target.mesh.matrixWorld)
+              .normalize();
+            sculptRing.visible = true;
+            sculptRing.position.copy(hit.point).addScaledVector(worldNorm, 0.015);
+            sculptRing.lookAt(sculptRing.position.clone().add(worldNorm));
+            sculptRing.scale.setScalar(sculptRadius);
+
+            if (isSculpting) {
+              target.grp.updateMatrixWorld(true);
+              const invMat = target.mesh.matrixWorld.clone().invert();
+              _vec3A.copy(hit.point).applyMatrix4(invMat);
+              _vec3B.copy(face.normal).normalize();
+              _vec3C.set(0, 0, 0);
+              if (lastSculptWorldPoint) {
+                const worldDelta = hit.point.clone().sub(lastSculptWorldPoint);
+                _vec3C
+                  .copy(worldDelta)
+                  .transformDirection(invMat)
+                  .multiplyScalar(worldDelta.length() * 2.2);
+              }
+              lastSculptWorldPoint = hit.point.clone();
+
+              const didModify = applySculptStrokeOnGeometry(
+                target.mesh.geometry,
+                _vec3A,
+                _vec3B,
+                _vec3C,
+                sculptBrush,
+                sculptRadius / Math.max(0.1, target.grp.scale.x),
+                sculptStrength,
+              );
+              if (didModify) sculptDirty = true;
+            }
+          } else {
+            sculptRing.visible = false;
+          }
+          requestRender();
+          return;
+        }
+
+        sculptRing.visible = false;
+
+        if (workspaceMode !== 'draft' && workspaceMode !== 'measure') return;
+        const now = performance.now();
+        if (now - lastMoveRaycast < 30) return;
+        lastMoveRaycast = now;
+
+        const pt =
+          workspaceMode === 'measure'
+            ? getSceneOrGroundHit(e.clientX, e.clientY)
+            : getGroundHit(e.clientX, e.clientY);
+        if (!pt) return;
+        hoverPoint = pt;
+
+        let segmentLength: number | null = null;
+        let segmentAngleDeg: number | null = null;
+        const refPt =
+          workspaceMode === 'measure'
+            ? measureStart
+            : draftPoints[draftPoints.length - 1];
+
+        if (refPt) {
+          const dx = pt.x - refPt.x;
+          const dz = pt.z - refPt.z;
+          const dy = pt.y - refPt.y;
+          segmentLength = Math.hypot(dx, dy, dz);
+          segmentAngleDeg = (Math.atan2(dz, dx) * 180) / Math.PI;
+        }
+
+        propsRef.current.onDraftHudUpdate({
+          cursor: { x: pt.x, y: pt.y, z: pt.z },
+          pointsCount: draftPoints.length,
+          segmentLength,
+          segmentAngleDeg,
+          osnapActive: Boolean(osnapHit),
+        });
+        rebuildDraftPreview();
+      };
+
+      const onPointerDown = (e: PointerEvent) => {
+        downPos = { x: e.clientX, y: e.clientY };
+
+        if (propsRef.current.workspaceMode === 'sculpt') {
+          const target = getSelectedSculptMesh();
+          if (target) {
+            getPointerNdc(e.clientX, e.clientY);
+            raycaster.setFromCamera(_pointer, activeCam);
+            const hits = raycaster.intersectObject(target.mesh, false);
+            if (hits.length > 0) {
+              isSculpting = true;
+              sculptDirty = false;
+              lastSculptWorldPoint = hits[0].point.clone();
+              controls.enabled = false;
+            }
+          }
+        }
+      };
+
+      const onPointerUp = (e: PointerEvent) => {
+        if (isSculpting) {
+          isSculpting = false;
+          controls.enabled = true;
+          lastSculptWorldPoint = null;
+          if (sculptDirty) {
+            const target = getSelectedSculptMesh();
+            const { selectedId, objects, onCommitVertexEdit } =
+              propsRef.current;
+            const objData = objects.find((o) => o.id === selectedId);
+            if (target && objData && selectedId) {
+              const posAttr = target.mesh.geometry.getAttribute('position');
+              const normAttr = target.mesh.geometry.getAttribute('normal');
+              const idxAttr = target.mesh.geometry.getIndex();
+              onCommitVertexEdit(selectedId, {
+                positions: Array.from(posAttr.array as Float32Array),
+                normals: normAttr
+                  ? Array.from(normAttr.array as Float32Array)
+                  : undefined,
+                indices: idxAttr
+                  ? Array.from(idxAttr.array as Uint16Array | Uint32Array)
+                  : objData.customMesh?.indices,
+              });
+            }
+          }
+          return;
+        }
+
+        if (isDraggingGizmo) return;
+        const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+        if (dist > 6) return;
+
+        const {
+          workspaceMode,
+          editSubMode,
+          draftTool,
+          selectedId,
+          onSelectObject,
+          onSelectVertex,
+          onSelectFace,
+          onCompleteDraftWall,
+          onCompleteDraftRect,
+          onCompleteDraftCircle,
+          onCompleteDraftArc,
+          onAddMeasurement,
+        } = propsRef.current;
+
+        if (workspaceMode === 'object') {
+          getPointerNdc(e.clientX, e.clientY);
+          raycaster.setFromCamera(_pointer, activeCam);
+          const hits = raycaster.intersectObjects(
+            sceneContentGroup.children,
+            true,
+          );
+          const meshHit = hits.find((h) => (h.object as THREE.Mesh).isMesh);
+          if (meshHit) {
+            let curr: THREE.Object3D | null = meshHit.object;
+            let foundId: string | null = null;
+            while (curr) {
+              if (curr.userData.cadObjectId) {
+                foundId = curr.userData.cadObjectId;
+                break;
+              }
+              curr = curr.parent;
+            }
+            onSelectObject(foundId);
+          } else {
+            onSelectObject(null);
+          }
+          return;
+        }
+
+        if (workspaceMode === 'edit') {
+          getPointerNdc(e.clientX, e.clientY);
+          raycaster.setFromCamera(_pointer, activeCam);
+
+          if (editSubMode === 'vertex') {
+            const hits = raycaster.intersectObjects(
+              editHandlesGroup.children,
+              false,
+            );
+            if (hits.length > 0) {
+              const idx = hits[0].object.userData.vertexIndex;
+              if (typeof idx === 'number') onSelectVertex(idx);
+            } else {
+              onSelectVertex(null);
+            }
+          } else if (editSubMode === 'face' && selectedId) {
+            const grp = objectMap.get(selectedId);
+            if (grp) {
+              const hits = raycaster.intersectObjects(grp.children, true);
+              const meshHit = hits.find(
+                (h) =>
+                  (h.object as THREE.Mesh).isMesh && h.faceIndex !== undefined,
+              );
+              if (meshHit && typeof meshHit.faceIndex === 'number') {
+                onSelectFace(meshHit.faceIndex);
+              } else {
+                onSelectFace(null);
+              }
+            }
+          }
+          return;
+        }
+
+        if (workspaceMode === 'draft') {
+          const pt = getGroundHit(e.clientX, e.clientY);
+          if (!pt) return;
+
+          if (draftTool === 'wall' || draftTool === 'window_wall') {
+            if (draftPoints.length === 0) {
+              draftPoints.push(pt);
+            } else {
+              const start = draftPoints[0];
+              if (start.distanceTo(pt) > 0.15) {
+                onCompleteDraftWall(
+                  { x: start.x, y: 0, z: start.z },
+                  { x: pt.x, y: 0, z: pt.z },
+                  draftTool === 'window_wall',
+                );
+              }
+              draftPoints.length = 0;
+            }
+          } else if (draftTool === 'rect') {
+            if (draftPoints.length === 0) {
+              draftPoints.push(pt);
+            } else {
+              const start = draftPoints[0];
+              if (
+                Math.abs(pt.x - start.x) > 0.15 &&
+                Math.abs(pt.z - start.z) > 0.15
+              ) {
+                onCompleteDraftRect(
+                  { x: start.x, y: 0, z: start.z },
+                  { x: pt.x, y: 0, z: pt.z },
+                );
+              }
+              draftPoints.length = 0;
+            }
+          } else if (draftTool === 'circle') {
+            if (draftPoints.length === 0) {
+              draftPoints.push(pt);
+            } else {
+              const center = draftPoints[0];
+              const radius = Math.hypot(pt.x - center.x, pt.z - center.z);
+              if (radius > 0.15) {
+                onCompleteDraftCircle(
+                  { x: center.x, y: 0, z: center.z },
+                  radius,
+                );
+              }
+              draftPoints.length = 0;
+            }
+          } else if (draftTool === 'arc') {
+            draftPoints.push(pt);
+            if (draftPoints.length === 3) {
+              onCompleteDraftArc(
+                { x: draftPoints[0].x, y: 0, z: draftPoints[0].z },
+                { x: draftPoints[2].x, y: 0, z: draftPoints[2].z },
+                { x: draftPoints[1].x, y: 0, z: draftPoints[1].z },
+              );
+              draftPoints.length = 0;
+            }
+          } else if (draftTool === 'polyline') {
+            if (
+              draftPoints.length >= 3 &&
+              draftPoints[0].distanceTo(pt) < 0.35
+            ) {
+              finishPolyline();
+              return;
+            }
+            draftPoints.push(pt);
+          }
+
+          propsRef.current.onDraftHudUpdate({
+            cursor: { x: pt.x, y: 0, z: pt.z },
+            pointsCount: draftPoints.length,
+            segmentLength: null,
+            segmentAngleDeg: null,
+            osnapActive: Boolean(osnapHit),
+          });
+          rebuildDraftPreview();
+          return;
+        }
+
+        if (workspaceMode === 'measure') {
+          const pt = getSceneOrGroundHit(e.clientX, e.clientY);
+          if (!pt) return;
+          if (!measureStart) {
+            measureStart = pt;
+          } else {
+            onAddMeasurement(
+              { x: measureStart.x, y: measureStart.y, z: measureStart.z },
+              { x: pt.x, y: pt.y, z: pt.z },
+            );
+            measureStart = null;
+          }
+          rebuildDraftPreview();
+        }
+      };
+
+      renderer.domElement.addEventListener('pointermove', onPointerMove);
+      renderer.domElement.addEventListener('pointerdown', onPointerDown);
+      renderer.domElement.addEventListener('pointerup', onPointerUp);
+
+      const handleResize = () => {
+        if (!container) return;
+        const w = container.clientWidth || window.innerWidth;
+        const h = container.clientHeight || window.innerHeight;
+        const asp = w / Math.max(1, h);
+
+        perspCam.aspect = asp;
+        perspCam.updateProjectionMatrix();
+
+        const dist = orthoCam.position.distanceTo(controls.target);
+        const fSize = Math.max(4, dist * 0.75);
+        orthoCam.left = (-fSize * asp) / 2;
+        orthoCam.right = (fSize * asp) / 2;
+        orthoCam.top = fSize / 2;
+        orthoCam.bottom = -fSize / 2;
+        orthoCam.updateProjectionMatrix();
+
+        [quadTopCam, quadFrontCam, quadRightCam].forEach((qc) => {
+          qc.left = (-quadFrustum * asp) / 2;
+          qc.right = (quadFrustum * asp) / 2;
+          qc.top = quadFrustum / 2;
+          qc.bottom = -quadFrustum / 2;
+          qc.updateProjectionMatrix();
+        });
+
+        renderer.setSize(w, h);
+        requestRender();
+      };
+
+      const resizeObserver = new ResizeObserver(handleResize);
+      resizeObserver.observe(container);
+      window.addEventListener('resize', handleResize);
+
+      engineRef.current = {
+        renderer,
+        scene,
+        perspCam,
+        orthoCam,
+        activeCam,
+        quadTopCam,
+        quadFrontCam,
+        quadRightCam,
+        keyLight,
+        hemiLight,
+        skyDome,
+        sunGizmo,
+        interiorLightsGroup,
+        controls,
+        transformControls,
+        sceneContentGroup,
+        terrainContainer,
+        waterMesh: null,
+        gridGroup,
+        axesGroup,
+        draftPreviewGroup,
+        measureGroup,
+        editHandlesGroup,
+        sectionHelperGroup,
+        sculptRing,
+        vertexGizmoAnchor,
+        objectMap,
+        osnapPoints,
+        isSoftwareGl,
+        maxAnisotropy,
+        requestRender,
+        startSimLoopIfNeeded,
+        rebuildObjects,
+        updateSelectionAndGizmo,
+        updateSectionHelper,
+        rebuildTerrain,
+        rebuildEditHandles,
+        rebuildMeasurements,
+        updateEnvironmentAndSection,
+        animateCameraTo,
+        draftPoints,
+        measureStart,
+        hoverPoint,
+        osnapHit,
+        rebuildDraftPreview,
+        clearDraft,
+        finishPolyline,
+      };
+
+      updateEnvironmentAndSection();
+      updateSectionHelper();
+      rebuildTerrain();
+      rebuildObjects();
+      rebuildMeasurements();
+      startSimLoopIfNeeded();
+
+      if (!isSoftwareGl) {
+        renderer.compile(scene, activeCam);
+      }
+      requestRender();
+
+      return () => {
+        cancelAnimationFrame(frameId);
+        clearTimeout(frameId);
+        cancelAnimationFrame(simFrameId);
+        clearTimeout(simFrameId);
+        simLoopRunning = false;
+        resizeObserver.disconnect();
+        window.removeEventListener('resize', handleResize);
+        renderer.domElement.removeEventListener('pointermove', onPointerMove);
+        renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+        renderer.domElement.removeEventListener('pointerup', onPointerUp);
+        renderer.domElement.removeEventListener(
+          'webglcontextlost',
+          handleContextLost,
+        );
+        renderer.domElement.removeEventListener(
+          'webglcontextrestored',
+          handleContextRestored,
+        );
+
+        controls.dispose();
+        transformControls.dispose();
+        disposeObjectTree(scene);
+        materialPool.forEach((m) => m.dispose());
+        materialPool.clear();
+        envTex.dispose();
+        renderer.dispose();
+        if (renderer.domElement.parentNode === container) {
+          container.removeChild(renderer.domElement);
+        }
+        engineRef.current = null;
+      };
+    }, []);
+
+    // Rebuild 3D meshes ONLY when scene objects, layer visibility, shading mode, or section cut changes
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.rebuildObjects();
+    }, [
+      props.objects,
+      props.layers,
+      props.shadingMode,
+      props.cadSettings.sectionAxis,
+      props.cadSettings.sectionOffset,
+    ]);
+
+    // O(1) Selection highlight & TransformGizmo update (zero geometry rebuild)
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.updateSelectionAndGizmo();
+      eng.rebuildEditHandles();
+    }, [
+      props.selectedId,
+      props.selectedVertexIndex,
+      props.selectedFaceIndex,
+      props.workspaceMode,
+      props.editSubMode,
+      props.transformTool,
+      props.shadingMode,
+      props.objects,
+      props.layers,
+    ]);
+
+    // Lightweight CAD Tool / Grid / Snap / Ortho sync (zero geometry rebuild)
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+
+      eng.transformControls.setSpace(props.cadSettings.transformSpace);
+
+      if (props.cadSettings.snapEnabled) {
+        eng.transformControls.setTranslationSnap(props.cadSettings.gridSnap);
+        eng.transformControls.setRotationSnap(
+          THREE.MathUtils.degToRad(props.cadSettings.angleSnapDeg),
+        );
+        eng.transformControls.setScaleSnap(0.1);
+      } else {
+        eng.transformControls.setTranslationSnap(null);
+        eng.transformControls.setRotationSnap(null);
+        eng.transformControls.setScaleSnap(null);
+      }
+
+      eng.gridGroup.visible = props.cadSettings.showGrid;
+      eng.axesGroup.visible = props.cadSettings.showAxes;
+      if (props.workspaceMode !== 'sculpt') {
+        eng.sculptRing.visible = false;
+      }
+
+      const wantOrtho = props.cadSettings.orthographic;
+      const currentlyOrtho =
+        eng.activeCam instanceof THREE.OrthographicCamera;
+      if (wantOrtho !== currentlyOrtho) {
+        const oldCam = eng.activeCam;
+        const newCam = wantOrtho ? eng.orthoCam : eng.perspCam;
+        newCam.position.copy(oldCam.position);
+        newCam.quaternion.copy(oldCam.quaternion);
+        if (newCam instanceof THREE.OrthographicCamera) {
+          const container = mountRef.current;
+          const w = container?.clientWidth || window.innerWidth;
+          const h = container?.clientHeight || window.innerHeight;
+          const asp = w / Math.max(1, h);
+          const dist = newCam.position.distanceTo(eng.controls.target);
+          const fSize = Math.max(4, dist * 0.75);
+          newCam.left = (-fSize * asp) / 2;
+          newCam.right = (fSize * asp) / 2;
+          newCam.top = fSize / 2;
+          newCam.bottom = -fSize / 2;
+          newCam.updateProjectionMatrix();
+        }
+        eng.activeCam = newCam;
+        eng.controls.object = newCam;
+        eng.transformControls.camera = newCam;
+      }
+
+      eng.rebuildDraftPreview();
+    }, [
+      props.workspaceMode,
+      props.draftTool,
+      props.cadSettings,
+    ]);
+
+    // Sync Section Plane visual helper ONLY when section cut changes
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.updateSectionHelper();
+    }, [props.cadSettings.sectionAxis, props.cadSettings.sectionOffset]);
+
+    // Sync Terrain when terrainConfig or section cut changes
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.rebuildTerrain();
+      eng.startSimLoopIfNeeded();
+    }, [
+      props.terrainConfig,
+      props.cadSettings.sectionAxis,
+      props.cadSettings.sectionOffset,
+    ]);
+
+    // Sync Sun & Lighting Rig when sunConfig changes
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.updateEnvironmentAndSection();
+      eng.startSimLoopIfNeeded();
+    }, [props.sunConfig]);
+
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.rebuildMeasurements();
+    }, [props.measurements]);
+
+    useImperativeHandle(ref, () => ({
+      exportOBJ: () => {
+        const eng = engineRef.current;
+        if (eng) exportSceneToOBJ(eng.sceneContentGroup);
+      },
+      exportSTL: () => {
+        const eng = engineRef.current;
+        if (eng) exportSceneToSTL(eng.sceneContentGroup);
+      },
+      exportGLB: async () => {
+        const eng = engineRef.current;
+        if (eng) await exportSceneToGLB(eng.sceneContentGroup);
+      },
+      exportPNG: () => {
+        const eng = engineRef.current;
+        if (eng) exportPngSnapshot(eng.renderer, eng.scene, eng.activeCam);
+      },
+      setCameraPreset: (preset: CameraPreset) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        const target = new THREE.Vector3(0, 3.2, 0);
+        if (preset === 'persp') {
+          eng.animateCameraTo(new THREE.Vector3(22, 13.5, 24), target);
+        } else if (preset === 'top') {
+          eng.animateCameraTo(
+            new THREE.Vector3(0, 32, 0.01),
+            new THREE.Vector3(0, 0, 0),
+          );
+        } else if (preset === 'front') {
+          eng.animateCameraTo(new THREE.Vector3(0, 4.8, 28), target);
+        } else if (preset === 'right') {
+          eng.animateCameraTo(new THREE.Vector3(28, 4.8, 0), target);
+        } else if (preset === 'iso') {
+          eng.animateCameraTo(new THREE.Vector3(22, 19, 22), target);
+        }
+      },
+      focusSelected: () => {
+        const eng = engineRef.current;
+        if (!eng || !propsRef.current.selectedId) return;
+        const grp = eng.objectMap.get(propsRef.current.selectedId);
+        if (!grp) return;
+        const box = new THREE.Box3().setFromObject(grp);
+        const center = new THREE.Vector3();
+        const size = new THREE.Vector3();
+        box.getCenter(center);
+        box.getSize(size);
+        const maxDim = Math.max(2, size.length());
+        const offset = eng.activeCam.position
+          .clone()
+          .sub(eng.controls.target)
+          .normalize()
+          .multiplyScalar(maxDim * 1.6);
+        if (offset.y < 1.2) offset.y = maxDim * 0.8;
+        eng.animateCameraTo(center.clone().add(offset), center);
+      },
+      finishDraftPolyline: () => {
+        engineRef.current?.finishPolyline();
+      },
+      cancelDraft: () => {
+        engineRef.current?.clearDraft();
+      },
+    }));
+
+    return (
+      <div className="relative w-full h-full overflow-hidden bg-[#1D1D1D]">
+        <div ref={mountRef} className="w-full h-full cad-canvas-container" />
+
+        {/* Quad View Split Dividers & Minimalist Labels */}
+        {props.cadSettings.quadView && (
+          <div className="pointer-events-none absolute inset-0 z-10">
+            <div className="absolute inset-y-0 left-1/2 w-px bg-white/15" />
+            <div className="absolute inset-x-0 top-1/2 h-px bg-white/15" />
+            <span className="absolute top-2 left-2 text-[10px] font-mono text-[#B8B8B8]">
+              Top Orthographic
+            </span>
+            <span className="absolute top-2 left-[calc(50%+8px)] text-[10px] font-mono text-[#E87D24]">
+              User Perspective
+            </span>
+            <span className="absolute top-[calc(50%+8px)] left-2 text-[10px] font-mono text-[#B8B8B8]">
+              Front Orthographic
+            </span>
+            <span className="absolute top-[calc(50%+8px)] left-[calc(50%+8px)] text-[10px] font-mono text-[#B8B8B8]">
+              Right Orthographic
+            </span>
+          </div>
+        )}
+
+        {/* Projected 3D CAD Measurement Callouts (unboxed, zero pills) */}
+        <div className="pointer-events-none absolute inset-0 overflow-hidden z-10">
+          {projectedMeasures.map(
+            (m) =>
+              m.visible && (
+                <div
+                  key={m.id}
+                  style={{
+                    transform: `translate(-50%, -50%) translate(${m.x}px, ${m.y}px)`,
+                  }}
+                  className="absolute left-0 top-0 px-1.5 py-0.5 rounded bg-[#1D1D1D]/95 border border-[#E87D24]/60 text-[11px] font-mono-tabular text-[#E5E5E5] whitespace-nowrap"
+                >
+                  {props.cadSettings.units === 'mm'
+                    ? `${(m.distance * 1000).toFixed(0)} mm`
+                    : props.cadSettings.units === 'cm'
+                      ? `${(m.distance * 100).toFixed(1)} cm`
+                      : `${m.distance.toFixed(2)} m`}
+                </div>
+              ),
+          )}
+        </div>
+
+        {contextLost && (
+          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[#1D1D1D] text-[#E5E5E5] p-6 text-center">
+            <p className="text-sm font-semibold">
+              WebGL Graphics Context Paused
+            </p>
+            <p className="mt-1 text-xs text-[#9E9E9E] max-w-sm">
+              Your browser reclaimed GPU memory. Reload or return to this tab to
+              restore the 3D viewport.
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  },
+);

@@ -1,0 +1,2396 @@
+import * as THREE from 'three';
+import * as BufferGeometryUtils from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import {
+  CadLayer,
+  CustomMeshPayload,
+  MaterialConfig,
+  ObjectKind,
+  SceneObjectData,
+  ScenePresetId,
+  ShadingMode,
+} from '../types/cad';
+import { getProceduralTexture, MATERIAL_PRESETS } from './proceduralTextures';
+
+let uidCounter = 100;
+export function nextId(prefix = 'obj'): string {
+  uidCounter += 1;
+  return `${prefix}_${Date.now().toString(36)}_${uidCounter}`;
+}
+
+export const DEFAULT_CAD_LAYERS: CadLayer[] = [
+  { id: '0 - Default', name: '0 - Default', color: '#A3A3A3', visible: true, locked: false },
+  { id: 'A-WALL', name: 'A-WALL', color: '#E5E5E5', visible: true, locked: false },
+  { id: 'A-GLAZ', name: 'A-GLAZ', color: '#C8D0C8', visible: true, locked: false },
+  { id: 'A-STRUC', name: 'A-STRUC', color: '#E87D24', visible: true, locked: false },
+  { id: 'A-ROOF', name: 'A-ROOF', color: '#B8936A', visible: true, locked: false },
+  { id: 'A-INT', name: 'A-INT', color: '#D4B896', visible: true, locked: false },
+  { id: 'A-LITE', name: 'A-LITE', color: '#F0C060', visible: true, locked: false },
+  { id: 'M-MECH', name: 'M-MECH', color: '#8CA08A', visible: true, locked: false },
+];
+
+export function createDefaultMaterial(
+  preset: SceneObjectData['material']['preset'] = 'concrete',
+): MaterialConfig {
+  const meta = MATERIAL_PRESETS[preset];
+  return {
+    preset,
+    color: meta.defaultColor,
+    roughness: meta.roughness,
+    metalness: meta.metalness,
+    opacity: meta.opacity,
+  };
+}
+
+export function createDefaultModifiers(): SceneObjectData['modifiers'] {
+  return {
+    mirrorX: false,
+    mirrorZ: false,
+    arrayCount: 1,
+    arrayOffsetX: 2.2,
+    arrayOffsetZ: 0,
+    flatShading: false,
+  };
+}
+
+export function buildMaterialFromConfig(
+  config: MaterialConfig,
+  shadingMode: ShadingMode,
+  isSelected: boolean,
+  maxAnisotropy: number,
+  isSoftwareGl: boolean,
+  roughnessDelta = 0,
+  metalnessDelta = 0,
+  clippingPlanes: THREE.Plane[] = [],
+  materialPool?: Map<string, THREE.Material>,
+  flatShading = false,
+  doubleSide = false,
+): THREE.Material {
+  const isGlass = config.preset === 'glass' || config.opacity < 0.95;
+  const roughness = THREE.MathUtils.clamp(
+    config.roughness + roughnessDelta,
+    0.04,
+    0.98,
+  );
+  const metalness = THREE.MathUtils.clamp(
+    config.metalness + metalnessDelta,
+    0,
+    1,
+  );
+  const wantDoubleSide = doubleSide || clippingPlanes.length > 0;
+  const clipKey = clippingPlanes.length > 0 ? 'clip' : 'noclip';
+  const poolKey = `${shadingMode}|${config.preset}|${config.color}|${roughness.toFixed(2)}|${metalness.toFixed(2)}|${config.opacity.toFixed(2)}|${flatShading ? 1 : 0}|${isSelected ? 1 : 0}|${wantDoubleSide ? 1 : 0}|${isSoftwareGl ? 1 : 0}|${clipKey}`;
+
+  if (materialPool && materialPool.has(poolKey)) {
+    return materialPool.get(poolKey)!;
+  }
+
+  let mat: THREE.Material;
+
+  if (shadingMode === 'wireframe') {
+    mat = new THREE.MeshBasicMaterial({
+      color: isSelected ? 0xe87d24 : 0x949a9e,
+      wireframe: true,
+      clippingPlanes,
+    });
+  } else if (shadingMode === 'technical') {
+    mat = new THREE.MeshStandardMaterial({
+      color: isSelected ? 0xe87d24 : 0x353535,
+      roughness: 0.78,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+      clippingPlanes,
+    });
+  } else if (shadingMode === 'solid') {
+    mat = new THREE.MeshStandardMaterial({
+      color: isSelected ? 0xd9c7ad : 0xb8b2a8,
+      roughness: THREE.MathUtils.clamp(0.72 + roughnessDelta, 0.08, 0.98),
+      metalness: 0.05,
+      flatShading,
+      clippingPlanes,
+      side: wantDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    });
+  } else if (isGlass) {
+    // Architectural reflective glazing without expensive second-pass transmission render target
+    mat = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(config.color),
+      roughness: Math.min(0.14, roughness),
+      metalness: Math.max(0.12, metalness),
+      transparent: true,
+      opacity: Math.min(0.42, Math.max(0.24, config.opacity)),
+      ior: 1.52,
+      reflectivity: 0.95,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      depthWrite: false,
+      clippingPlanes,
+      side: wantDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    });
+  } else {
+    const tex = getProceduralTexture(config.preset, maxAnisotropy);
+    mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(config.color),
+      map: tex,
+      roughness,
+      metalness,
+      flatShading,
+      emissive: isSelected ? new THREE.Color(0x2d1b04) : new THREE.Color(0x000000),
+      emissiveIntensity: isSelected ? 0.48 : 0,
+      clippingPlanes,
+      side: wantDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
+    });
+  }
+
+  if (materialPool) {
+    mat.userData.sharedMaterial = true;
+    materialPool.set(poolKey, mat);
+  }
+  return mat;
+}
+
+function makeGearShape(
+  teeth: number,
+  outerR: number,
+  innerR: number,
+  holeR: number,
+): THREE.Shape {
+  const shape = new THREE.Shape();
+  const step = (Math.PI * 2) / teeth;
+  for (let i = 0; i < teeth; i++) {
+    const a0 = i * step;
+    const a1 = a0 + step * 0.22;
+    const a2 = a0 + step * 0.34;
+    const a3 = a0 + step * 0.66;
+    const a4 = a0 + step * 0.78;
+    const p0 = [Math.cos(a0) * innerR, Math.sin(a0) * innerR];
+    const p1 = [Math.cos(a1) * innerR, Math.sin(a1) * innerR];
+    const p2 = [Math.cos(a2) * outerR, Math.sin(a2) * outerR];
+    const p3 = [Math.cos(a3) * outerR, Math.sin(a3) * outerR];
+    const p4 = [Math.cos(a4) * innerR, Math.sin(a4) * innerR];
+    if (i === 0) shape.moveTo(p0[0], p0[1]);
+    else shape.lineTo(p0[0], p0[1]);
+    shape.lineTo(p1[0], p1[1]);
+    shape.lineTo(p2[0], p2[1]);
+    shape.lineTo(p3[0], p3[1]);
+    shape.lineTo(p4[0], p4[1]);
+  }
+  shape.closePath();
+
+  const hole = new THREE.Path();
+  hole.absarc(0, 0, holeR, 0, Math.PI * 2, true);
+  shape.holes.push(hole);
+  return shape;
+}
+
+/**
+ * Merges static sub-meshes within a single unit that share the exact same material instance.
+ * Reduces WebGL draw calls by 4x–10x on multi-part stairs, trusses, furniture & buildings
+ * while preserving exact geometry, UV mapping, and selection picking.
+ */
+function optimizeUnitByMaterial(
+  unit: THREE.Group,
+  cadObjectId: string,
+) {
+  const buckets = new Map<THREE.Material, THREE.Mesh[]>();
+  const keepStandalone: THREE.Object3D[] = [];
+
+  for (const child of unit.children) {
+    const mesh = child as THREE.Mesh;
+    if (
+      !mesh.isMesh ||
+      Array.isArray(mesh.material) ||
+      mesh.userData.noMerge ||
+      mesh.renderOrder > 0
+    ) {
+      keepStandalone.push(child);
+      continue;
+    }
+    const list = buckets.get(mesh.material) || [];
+    list.push(mesh);
+    buckets.set(mesh.material, list);
+  }
+
+  let hasMergeableBucket = false;
+  for (const list of buckets.values()) {
+    if (list.length > 1) {
+      hasMergeableBucket = true;
+      break;
+    }
+  }
+  if (!hasMergeableBucket) return;
+
+  unit.updateMatrixWorld(true);
+  const nextChildren: THREE.Object3D[] = [...keepStandalone];
+
+  for (const [mat, meshes] of buckets.entries()) {
+    if (meshes.length === 1) {
+      nextChildren.push(meshes[0]);
+      continue;
+    }
+    const geos: THREE.BufferGeometry[] = [];
+    for (const m of meshes) {
+      let g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      m.updateMatrix();
+      g.applyMatrix4(m.matrix);
+      g.deleteAttribute('tangent');
+      if (!g.getAttribute('normal')) g.computeVertexNormals();
+      if (!g.getAttribute('uv')) {
+        const count = g.getAttribute('position').count;
+        g.setAttribute(
+          'uv',
+          new THREE.BufferAttribute(new Float32Array(count * 2), 2),
+        );
+      }
+      geos.push(g);
+    }
+    const merged = BufferGeometryUtils.mergeGeometries(geos, false);
+    geos.forEach((g) => g.dispose());
+    meshes.forEach((m) => m.geometry.dispose());
+
+    if (merged) {
+      merged.computeBoundingSphere();
+      const combined = new THREE.Mesh(merged, mat);
+      combined.castShadow = meshes[0].castShadow;
+      combined.receiveShadow = meshes[0].receiveShadow;
+      combined.userData.cadObjectId = cadObjectId;
+      nextChildren.push(combined);
+    }
+  }
+
+  unit.clear();
+  nextChildren.forEach((ch) => unit.add(ch));
+}
+
+export function buildSingleUnitGroup(
+  data: SceneObjectData,
+  shadingMode: ShadingMode,
+  isSelected: boolean,
+  maxAnisotropy: number,
+  isSoftwareGl: boolean,
+  clippingPlanes: THREE.Plane[] = [],
+  materialPool?: Map<string, THREE.Material>,
+  doubleSide = false,
+): THREE.Group {
+  const unit = new THREE.Group();
+  const p = data.params || {};
+
+  const makeMat = (
+    overridePreset?: MaterialConfig['preset'],
+    overrideColor?: string,
+    roughDelta = 0,
+    metalDelta = 0,
+  ) => {
+    const cfg: MaterialConfig = overridePreset
+      ? {
+          ...createDefaultMaterial(overridePreset),
+          color: overrideColor || createDefaultMaterial(overridePreset).color,
+        }
+      : data.material;
+    return buildMaterialFromConfig(
+      cfg,
+      shadingMode,
+      isSelected,
+      maxAnisotropy,
+      isSoftwareGl,
+      roughDelta,
+      metalDelta,
+      clippingPlanes,
+      materialPool,
+      data.modifiers.flatShading,
+      doubleSide,
+    );
+  };
+
+  const addPart = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    pos: [number, number, number] = [0, 0, 0],
+    rot: [number, number, number] = [0, 0, 0],
+    options?: { noShadow?: boolean; noMerge?: boolean },
+  ) => {
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    mesh.rotation.set(rot[0], rot[1], rot[2]);
+    mesh.castShadow = !options?.noShadow;
+    mesh.receiveShadow = !options?.noShadow;
+    mesh.userData.cadObjectId = data.id;
+    if (options?.noMerge) mesh.userData.noMerge = true;
+    unit.add(mesh);
+    return mesh;
+  };
+
+  if (data.customMesh) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute(data.customMesh.positions, 3),
+    );
+    if (data.customMesh.uvs && data.customMesh.uvs.length > 0) {
+      geo.setAttribute(
+        'uv',
+        new THREE.Float32BufferAttribute(data.customMesh.uvs, 2),
+      );
+    }
+    if (data.customMesh.indices && data.customMesh.indices.length > 0) {
+      geo.setIndex(data.customMesh.indices);
+    }
+    if (data.customMesh.normals && data.customMesh.normals.length > 0) {
+      geo.setAttribute(
+        'normal',
+        new THREE.Float32BufferAttribute(data.customMesh.normals, 3),
+      );
+    } else {
+      geo.computeVertexNormals();
+    }
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    addPart(geo, makeMat());
+    return unit;
+  }
+
+  switch (data.kind) {
+    case 'box': {
+      const w = p.width ?? 1.6;
+      const h = p.height ?? 1.6;
+      const d = p.depth ?? 1.6;
+      addPart(new THREE.BoxGeometry(w, h, d, 2, 2, 2), makeMat(), [0, h / 2, 0]);
+      break;
+    }
+    case 'cylinder': {
+      const r = p.radius ?? 0.75;
+      const h = p.height ?? 1.8;
+      addPart(
+        new THREE.CylinderGeometry(r, r, h, 24, 2),
+        makeMat(),
+        [0, h / 2, 0],
+      );
+      break;
+    }
+    case 'sphere': {
+      const r = p.radius ?? 0.9;
+      addPart(new THREE.SphereGeometry(r, 28, 20), makeMat(), [0, r, 0]);
+      break;
+    }
+    case 'cone': {
+      const r = p.radius ?? 0.85;
+      const h = p.height ?? 1.8;
+      addPart(new THREE.ConeGeometry(r, h, 24, 2), makeMat(), [0, h / 2, 0]);
+      break;
+    }
+    case 'torus': {
+      const r = p.radius ?? 0.85;
+      const tube = p.tube ?? 0.28;
+      addPart(
+        new THREE.TorusGeometry(r, tube, 18, 42),
+        makeMat(),
+        [0, r + tube, 0],
+      );
+      break;
+    }
+    case 'plane': {
+      const w = p.width ?? 4;
+      const d = p.depth ?? 4;
+      addPart(
+        new THREE.BoxGeometry(w, 0.08, d, 4, 1, 4),
+        makeMat(),
+        [0, 0.04, 0],
+      );
+      break;
+    }
+    case 'wall': {
+      const len = p.width ?? 4.0;
+      const h = p.height ?? 2.8;
+      const thick = p.depth ?? 0.28;
+      const plinthH = 0.14;
+      const copingH = 0.08;
+      const bodyH = Math.max(0.2, h - plinthH - copingH);
+      const bodyMat = makeMat();
+      addPart(
+        new THREE.BoxGeometry(len + 0.04, plinthH, thick + 0.05),
+        makeMat(undefined, undefined, 0.1, -0.02),
+        [0, plinthH / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(len, bodyH, thick, 2, 2, 1),
+        bodyMat,
+        [0, plinthH + bodyH / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(len + 0.05, copingH, thick + 0.06),
+        makeMat('steel', '#363C44', -0.25, 0.4),
+        [0, plinthH + bodyH + copingH / 2, 0],
+      );
+      break;
+    }
+    case 'door_wall': {
+      const w = p.width ?? 3.2;
+      const h = p.height ?? 2.8;
+      const d = p.depth ?? 0.28;
+      const doorW = Math.min(1.05, w * 0.45);
+      const doorH = Math.min(2.15, h * 0.78);
+      const sideW = (w - doorW) / 2;
+      const wallMat = makeMat();
+      const oakMat = makeMat('oak', '#9A6C44', -0.1);
+      const metalMat = makeMat('aluminum', '#CBD2D9', -0.35, 0.85);
+
+      if (sideW > 0.05) {
+        addPart(
+          new THREE.BoxGeometry(sideW, h, d),
+          wallMat,
+          [-w / 2 + sideW / 2, h / 2, 0],
+        );
+        addPart(
+          new THREE.BoxGeometry(sideW, h, d),
+          wallMat,
+          [w / 2 - sideW / 2, h / 2, 0],
+        );
+      }
+      addPart(
+        new THREE.BoxGeometry(doorW, h - doorH, d),
+        wallMat,
+        [0, doorH + (h - doorH) / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(0.06, doorH, d + 0.04),
+        oakMat,
+        [-doorW / 2 + 0.03, doorH / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(0.06, doorH, d + 0.04),
+        oakMat,
+        [doorW / 2 - 0.03, doorH / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(doorW, 0.06, d + 0.04),
+        oakMat,
+        [0, doorH - 0.03, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(doorW - 0.12, doorH - 0.06, 0.05),
+        oakMat,
+        [-0.08, (doorH - 0.06) / 2, 0.14],
+        [0, -0.22, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(0.14, 0.03, 0.08),
+        metalMat,
+        [doorW * 0.3, 1.02, 0.2],
+      );
+      break;
+    }
+    case 'column': {
+      const r = p.radius ?? 0.24;
+      const h = p.height ?? 3.0;
+      const baseH = 0.18;
+      const capH = 0.16;
+      const shaftH = Math.max(0.4, h - baseH - capH);
+      const capMat = makeMat('steel', '#32373F', -0.25, 0.5);
+      addPart(
+        new THREE.BoxGeometry(r * 2.7, baseH, r * 2.7),
+        capMat,
+        [0, baseH / 2, 0],
+      );
+      addPart(
+        new THREE.CylinderGeometry(r * 1.15, r * 1.25, 0.08, 16),
+        makeMat(undefined, undefined, -0.15),
+        [0, baseH + 0.04, 0],
+      );
+      addPart(
+        new THREE.CylinderGeometry(r * 0.94, r, shaftH, 20, 1),
+        makeMat(),
+        [0, baseH + shaftH / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(r * 2.6, capH, r * 2.6),
+        capMat,
+        [0, baseH + shaftH + capH / 2, 0],
+      );
+      break;
+    }
+    case 'staircase': {
+      const steps = Math.max(3, Math.round(p.steps ?? 8));
+      const width = p.width ?? 1.4;
+      const totalH = p.height ?? 2.4;
+      const totalD = p.depth ?? 2.8;
+      const stepH = totalH / steps;
+      const stepD = totalD / steps;
+      const treadMat = makeMat();
+      const stringerMat = makeMat('steel', '#2D3239', -0.3, 0.65);
+
+      for (let i = 0; i < steps; i++) {
+        const y = i * stepH + stepH / 2;
+        const z = -totalD / 2 + i * stepD + stepD / 2;
+        addPart(
+          new THREE.BoxGeometry(width, 0.08, stepD + 0.03),
+          treadMat,
+          [0, y + stepH / 2 - 0.04, z],
+        );
+        addPart(
+          new THREE.BoxGeometry(width * 0.86, stepH, stepD * 0.28),
+          stringerMat,
+          [0, y, z - stepD * 0.22],
+        );
+      }
+      const diagLen = Math.hypot(totalH, totalD);
+      const angle = Math.atan2(totalH, totalD);
+      for (const side of [-1, 1]) {
+        addPart(
+          new THREE.BoxGeometry(0.06, 0.16, diagLen),
+          stringerMat,
+          [side * (width / 2 + 0.03), totalH / 2 - 0.06, 0],
+          [-angle, 0, 0],
+        );
+      }
+      break;
+    }
+    case 'spiral_stair': {
+      const steps = Math.max(6, Math.round(p.steps ?? 12));
+      const radius = p.radius ?? 1.35;
+      const totalH = p.height ?? 3.0;
+      const stepH = totalH / steps;
+      const spineMat = makeMat('steel', '#2D3239', -0.25, 0.75);
+      const treadMat = makeMat('oak', '#A67850', 0.1);
+
+      addPart(
+        new THREE.CylinderGeometry(0.14, 0.16, totalH + 0.25, 16),
+        spineMat,
+        [0, (totalH + 0.25) / 2, 0],
+      );
+      for (let i = 0; i < steps; i++) {
+        const ang = (i / steps) * Math.PI * 1.75;
+        const y = (i + 1) * stepH;
+        const cx = Math.cos(ang) * (radius * 0.55);
+        const cz = Math.sin(ang) * (radius * 0.55);
+        addPart(
+          new THREE.BoxGeometry(radius * 0.9, 0.07, 0.42),
+          treadMat,
+          [cx, y, cz],
+          [0, -ang, 0],
+        );
+        const px = Math.cos(ang) * (radius * 0.94);
+        const pz = Math.sin(ang) * (radius * 0.94);
+        addPart(
+          new THREE.CylinderGeometry(0.022, 0.022, 0.9, 8),
+          spineMat,
+          [px, y + 0.45, pz],
+        );
+      }
+      break;
+    }
+    case 'window_wall': {
+      const w = p.width ?? 3.6;
+      const h = p.height ?? 2.8;
+      const d = p.depth ?? 0.24;
+      const frameThick = 0.12;
+      const frameMat = makeMat('aluminum', '#48505A', -0.3, 0.75);
+      const glassMat = makeMat('glass', '#B8C8CC');
+      const sillMat = makeMat('concrete', '#7E848B', 0.25);
+
+      addPart(new THREE.BoxGeometry(w, 0.22, d + 0.06), sillMat, [0, 0.11, 0]);
+      addPart(
+        new THREE.BoxGeometry(w, 0.24, d + 0.04),
+        sillMat,
+        [0, h - 0.12, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(frameThick, h - 0.46, d * 0.8),
+        frameMat,
+        [-w / 2 + frameThick / 2, h / 2, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(frameThick, h - 0.46, d * 0.8),
+        frameMat,
+        [w / 2 - frameThick / 2, h / 2, 0],
+      );
+      // Intermediate vertical mullions proportional to span
+      const mullions = Math.max(1, Math.round(w / 2.2) - 1);
+      for (let i = 1; i <= mullions; i++) {
+        const mx = -w / 2 + (i * w) / (mullions + 1);
+        addPart(
+          new THREE.BoxGeometry(0.07, h - 0.46, d * 0.6),
+          frameMat,
+          [mx, h / 2, 0],
+        );
+      }
+      addPart(
+        new THREE.BoxGeometry(w - frameThick * 2, 0.07, d * 0.6),
+        frameMat,
+        [0, h * 0.68, 0],
+      );
+      const glassMesh = addPart(
+        new THREE.BoxGeometry(w - frameThick * 2, h - 0.48, 0.03),
+        glassMat,
+        [0, h / 2, 0],
+      );
+      glassMesh.renderOrder = 2;
+      break;
+    }
+    case 'pavilion_roof': {
+      const w = p.width ?? 6.4;
+      const d = p.depth ?? 5.2;
+      const h = p.height ?? 0.28;
+      const fasciaMat = makeMat('steel', '#2A2F37', -0.25, 0.7);
+      const soffitMat = makeMat('oak', '#A67850', 0.2);
+
+      addPart(
+        new THREE.BoxGeometry(w, h * 0.55, d),
+        makeMat(),
+        [0, h * 0.72, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(w - 0.18, h * 0.35, d - 0.18),
+        soffitMat,
+        [0, h * 0.22, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(w + 0.06, h * 0.85, 0.06),
+        fasciaMat,
+        [0, h * 0.5, d / 2],
+      );
+      addPart(
+        new THREE.BoxGeometry(w + 0.06, h * 0.85, 0.06),
+        fasciaMat,
+        [0, h * 0.5, -d / 2],
+      );
+      break;
+    }
+    case 'gable_roof': {
+      const w = p.width ?? 5.2;
+      const d = p.depth ?? 4.4;
+      const h = p.height ?? 1.6;
+      const roofMat = makeMat();
+      const trimMat = makeMat('oak', '#8E623D', 0.15);
+      const halfD = d / 2;
+      const slopeLen = Math.hypot(halfD + 0.35, h);
+      const angle = Math.atan2(h, halfD);
+
+      addPart(
+        new THREE.BoxGeometry(w + 0.4, 0.14, slopeLen),
+        roofMat,
+        [0, h / 2, halfD / 2 + 0.08],
+        [angle, 0, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(w + 0.4, 0.14, slopeLen),
+        roofMat,
+        [0, h / 2, -halfD / 2 - 0.08],
+        [-angle, 0, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry(w + 0.48, 0.22, 0.18),
+        trimMat,
+        [0, h + 0.04, 0],
+      );
+      break;
+    }
+    case 'archway': {
+      const w = p.width ?? 3.2;
+      const h = p.height ?? 3.0;
+      const d = p.depth ?? 0.45;
+      const innerR = w * 0.32;
+      const shape = new THREE.Shape();
+      shape.moveTo(-w / 2, 0);
+      shape.lineTo(-innerR, 0);
+      shape.lineTo(-innerR, h - innerR - 0.35);
+      shape.absarc(0, h - innerR - 0.35, innerR, Math.PI, 0, true);
+      shape.lineTo(innerR, 0);
+      shape.lineTo(w / 2, 0);
+      shape.lineTo(w / 2, h);
+      shape.lineTo(-w / 2, h);
+      shape.closePath();
+
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: d,
+        bevelEnabled: true,
+        bevelThickness: 0.03,
+        bevelSize: 0.025,
+        bevelSegments: 2,
+      });
+      geo.translate(0, 0, -d / 2);
+      addPart(geo, makeMat());
+      const plinthMat = makeMat('steel', '#32373F', -0.25, 0.45);
+      addPart(
+        new THREE.BoxGeometry((w - innerR * 2) / 2 + 0.08, 0.16, d + 0.08),
+        plinthMat,
+        [-(w / 2 + innerR) / 2, 0.08, 0],
+      );
+      addPart(
+        new THREE.BoxGeometry((w - innerR * 2) / 2 + 0.08, 0.16, d + 0.08),
+        plinthMat,
+        [(w / 2 + innerR) / 2, 0.08, 0],
+      );
+      break;
+    }
+    case 'truss': {
+      const len = p.width ?? 6.0;
+      const h = p.height ?? 0.85;
+      const d = p.depth ?? 0.5;
+      const bays = 6;
+      const bayW = len / bays;
+      const chordMat = makeMat();
+      const webMat = makeMat('aluminum', '#B4BCC4', -0.2, 0.85);
+
+      addPart(new THREE.BoxGeometry(len, 0.09, d), chordMat, [0, h - 0.045, 0]);
+      addPart(new THREE.BoxGeometry(len, 0.09, d), chordMat, [0, 0.045, 0]);
+      for (let i = 0; i <= bays; i++) {
+        const x = -len / 2 + i * bayW;
+        addPart(new THREE.BoxGeometry(0.06, h, d * 0.7), webMat, [x, h / 2, 0]);
+        if (i < bays) {
+          const diagLen = Math.hypot(bayW, h - 0.08);
+          const ang = Math.atan2(h - 0.08, bayW) * (i % 2 === 0 ? 1 : -1);
+          addPart(
+            new THREE.BoxGeometry(diagLen, 0.055, d * 0.5),
+            webMat,
+            [x + bayW / 2, h / 2, 0],
+            [0, 0, ang],
+          );
+        }
+      }
+      break;
+    }
+    case 'gear': {
+      const teeth = Math.max(8, Math.round(p.teeth ?? 16));
+      const outerR = p.radius ?? 1.1;
+      const innerR = outerR * 0.82;
+      const holeR = outerR * 0.24;
+      const thickness = p.height ?? 0.28;
+
+      const shape = makeGearShape(teeth, outerR, innerR, holeR);
+      const extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+        depth: thickness,
+        bevelEnabled: true,
+        bevelThickness: 0.025,
+        bevelSize: 0.02,
+        bevelSegments: 2,
+      });
+      extrudeGeo.rotateX(-Math.PI / 2);
+      extrudeGeo.center();
+      addPart(extrudeGeo, makeMat(), [0, thickness / 2 + 0.025, 0]);
+      addPart(
+        new THREE.CylinderGeometry(
+          holeR * 1.45,
+          holeR * 1.45,
+          thickness * 1.35,
+          20,
+        ),
+        makeMat('steel', '#3D444E', 0.15, -0.1),
+        [0, thickness * 0.68, 0],
+      );
+      addPart(
+        new THREE.CylinderGeometry(
+          holeR * 1.02,
+          holeR * 1.02,
+          thickness * 1.5,
+          18,
+        ),
+        makeMat('oak', '#C29346', -0.35, 0.85),
+        [0, thickness * 0.75, 0],
+      );
+      break;
+    }
+
+    // =========================================================================
+    // INTERIOR DESIGN & ARCHITECTURAL LIGHTING LIBRARY
+    // =========================================================================
+    case 'sofa': {
+      const w = p.width ?? 2.8;
+      const d = p.depth ?? 1.05;
+      const h = p.height ?? 0.78;
+      const cushionMat = makeMat();
+      const baseMat = makeMat('oak', '#8A5D3B', -0.05);
+      const accentMat = makeMat('fabric', '#9A6344', 0.05);
+
+      // Plinth & recessed legs
+      addPart(
+        new THREE.BoxGeometry(w, 0.1, d),
+        baseMat,
+        [0, 0.14, 0],
+      );
+      for (const lx of [-w / 2 + 0.14, w / 2 - 0.14]) {
+        for (const lz of [-d / 2 + 0.14, d / 2 - 0.14]) {
+          addPart(
+            new THREE.CylinderGeometry(0.03, 0.025, 0.09, 8),
+            baseMat,
+            [lx, 0.045, lz],
+          );
+        }
+      }
+      // Three seat cushions
+      const cW = (w - 0.34) / 3;
+      for (let i = 0; i < 3; i++) {
+        const cx = -w / 2 + 0.17 + cW / 2 + i * cW;
+        addPart(
+          new THREE.BoxGeometry(cW - 0.02, 0.2, d - 0.16),
+          cushionMat,
+          [cx, 0.29, 0.04],
+        );
+        // Backrest cushion
+        addPart(
+          new THREE.BoxGeometry(cW - 0.03, h - 0.36, 0.18),
+          cushionMat,
+          [cx, 0.38 + (h - 0.36) / 2, -d / 2 + 0.22],
+          [-0.12, 0, 0],
+        );
+      }
+      // Frame back & side armrests
+      addPart(
+        new THREE.BoxGeometry(w, h - 0.22, 0.14),
+        cushionMat,
+        [0, 0.19 + (h - 0.22) / 2, -d / 2 + 0.07],
+      );
+      for (const sx of [-1, 1]) {
+        addPart(
+          new THREE.BoxGeometry(0.16, 0.48, d),
+          cushionMat,
+          [sx * (w / 2 - 0.08), 0.38, 0],
+        );
+        // Throw pillow
+        addPart(
+          new THREE.BoxGeometry(0.36, 0.34, 0.12),
+          accentMat,
+          [sx * (w / 2 - 0.36), 0.52, -d / 2 + 0.36],
+          [-0.2, sx * -0.25, sx * 0.12],
+        );
+      }
+      break;
+    }
+    case 'dining_table': {
+      const w = p.width ?? 2.6;
+      const d = p.depth ?? 1.1;
+      const h = p.height ?? 0.76;
+      const topMat = makeMat();
+      const legMat = makeMat('steel', '#2C3036', -0.2, 0.7);
+      const chairMat = makeMat('fabric', '#9E9689', 0.1);
+
+      // Tabletop slab
+      addPart(new THREE.BoxGeometry(w, 0.07, d), topMat, [0, h - 0.035, 0]);
+      // Architectural trestle legs
+      for (const sx of [-1, 1]) {
+        const lx = sx * (w / 2 - 0.32);
+        addPart(new THREE.BoxGeometry(0.08, h - 0.07, 0.08), legMat, [
+          lx,
+          (h - 0.07) / 2,
+          -d / 2 + 0.16,
+        ]);
+        addPart(new THREE.BoxGeometry(0.08, h - 0.07, 0.08), legMat, [
+          lx,
+          (h - 0.07) / 2,
+          d / 2 - 0.16,
+        ]);
+        addPart(new THREE.BoxGeometry(0.06, 0.06, d - 0.24), legMat, [
+          lx,
+          0.18,
+          0,
+        ]);
+      }
+      // 6 dining chairs (3 per side)
+      for (let i = -1; i <= 1; i++) {
+        const cx = i * (w * 0.31);
+        for (const side of [-1, 1]) {
+          const cz = side * (d / 2 + 0.24);
+          // Seat
+          addPart(new THREE.BoxGeometry(0.46, 0.06, 0.44), chairMat, [
+            cx,
+            0.45,
+            cz,
+          ]);
+          // Backrest
+          addPart(
+            new THREE.BoxGeometry(0.46, 0.42, 0.05),
+            chairMat,
+            [cx, 0.68, cz + side * 0.2],
+            [side * 0.08, 0, 0],
+          );
+          // 4 slim legs
+          for (const lx of [-0.19, 0.19]) {
+            for (const lz of [-0.18, 0.18]) {
+              addPart(new THREE.BoxGeometry(0.035, 0.44, 0.035), legMat, [
+                cx + lx,
+                0.22,
+                cz + lz,
+              ]);
+            }
+          }
+        }
+      }
+      break;
+    }
+    case 'kitchen_island': {
+      const w = p.width ?? 3.0;
+      const d = p.depth ?? 1.15;
+      const h = p.height ?? 0.92;
+      const counterMat = makeMat('marble', '#EAE6DE', -0.05, 0.02);
+      const cabMat = makeMat();
+      const steelMat = makeMat('aluminum', '#CFD4D8', -0.25, 0.85);
+
+      // Recessed toe kick
+      addPart(new THREE.BoxGeometry(w - 0.16, 0.1, d - 0.18), steelMat, [
+        0,
+        0.05,
+        0,
+      ]);
+      // Main cabinetry body
+      addPart(
+        new THREE.BoxGeometry(w - 0.12, h - 0.16, d - 0.22),
+        cabMat,
+        [0, 0.1 + (h - 0.16) / 2, -0.06],
+      );
+      // Waterfall marble countertop + side slabs
+      addPart(
+        new THREE.BoxGeometry(w, 0.06, d),
+        counterMat,
+        [0, h - 0.03, 0],
+      );
+      addPart(new THREE.BoxGeometry(0.06, h, d), counterMat, [
+        -w / 2 + 0.03,
+        h / 2,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(0.06, h, d), counterMat, [
+        w / 2 - 0.03,
+        h / 2,
+        0,
+      ]);
+      // Sink basin & gooseneck faucet
+      addPart(new THREE.BoxGeometry(0.68, 0.03, 0.44), steelMat, [
+        -0.45,
+        h + 0.005,
+        -0.08,
+      ]);
+      addPart(new THREE.CylinderGeometry(0.02, 0.024, 0.3, 10), steelMat, [
+        -0.45,
+        h + 0.15,
+        -0.34,
+      ]);
+      addPart(new THREE.BoxGeometry(0.03, 0.03, 0.16), steelMat, [
+        -0.45,
+        h + 0.29,
+        -0.27,
+      ]);
+      // 3 Counter bar stools along front overhang
+      for (let i = -1; i <= 1; i++) {
+        const sx = i * (w * 0.28);
+        const sz = d / 2 + 0.26;
+        addPart(new THREE.CylinderGeometry(0.18, 0.18, 0.06, 14), cabMat, [
+          sx,
+          0.66,
+          sz,
+        ]);
+        addPart(new THREE.CylinderGeometry(0.028, 0.035, 0.64, 10), steelMat, [
+          sx,
+          0.32,
+          sz,
+        ]);
+        addPart(new THREE.CylinderGeometry(0.17, 0.19, 0.03, 14), steelMat, [
+          sx,
+          0.015,
+          sz,
+        ]);
+      }
+      break;
+    }
+    case 'bed': {
+      const w = p.width ?? 2.1;
+      const d = p.depth ?? 2.3;
+      const h = p.height ?? 1.05;
+      const frameMat = makeMat('oak', '#7D5436', 0.05);
+      const linenMat = makeMat();
+      const duvetMat = makeMat('fabric', '#8D857B', 0.05);
+
+      // Platform base
+      addPart(new THREE.BoxGeometry(w, 0.24, d), frameMat, [0, 0.14, 0]);
+      // Headboard
+      addPart(new THREE.BoxGeometry(w + 0.8, h, 0.14), frameMat, [
+        0,
+        h / 2 + 0.12,
+        -d / 2 + 0.07,
+      ]);
+      // Mattress
+      addPart(new THREE.BoxGeometry(w - 0.12, 0.26, d - 0.22), linenMat, [
+        0,
+        0.39,
+        0.05,
+      ]);
+      // Folded throw duvet
+      addPart(
+        new THREE.BoxGeometry(w - 0.08, 0.1, d * 0.56),
+        duvetMat,
+        [0, 0.52, d * 0.18],
+      );
+      // 2 Pillows
+      for (const px of [-w * 0.24, w * 0.24]) {
+        addPart(
+          new THREE.BoxGeometry(0.68, 0.12, 0.42),
+          linenMat,
+          [px, 0.56, -d / 2 + 0.42],
+          [0.18, 0, 0],
+        );
+      }
+      // Twin floating nightstands
+      for (const sx of [-1, 1]) {
+        addPart(new THREE.BoxGeometry(0.46, 0.22, 0.42), frameMat, [
+          sx * (w / 2 + 0.34),
+          0.34,
+          -d / 2 + 0.24,
+        ]);
+      }
+      break;
+    }
+    case 'bookshelf': {
+      const w = p.width ?? 2.4;
+      const h = p.height ?? 2.4;
+      const d = p.depth ?? 0.42;
+      const frameMat = makeMat('steel', '#2C3036', -0.2, 0.7);
+      const shelfMat = makeMat();
+      const bookMatA = makeMat('fabric', '#9A6344', 0.1);
+      const bookMatB = makeMat('plaster', '#CBC5BA', 0.1);
+
+      // 3 Vertical steel uprights (front & back = 6 posts)
+      for (const ux of [-w / 2 + 0.03, 0, w / 2 - 0.03]) {
+        for (const uz of [-d / 2 + 0.03, d / 2 - 0.03]) {
+          addPart(new THREE.BoxGeometry(0.04, h, 0.04), frameMat, [
+            ux,
+            h / 2,
+            uz,
+          ]);
+        }
+      }
+      // 5 Shelves + staggered book rows
+      const tiers = 5;
+      for (let t = 0; t < tiers; t++) {
+        const sy = 0.12 + (t * (h - 0.24)) / (tiers - 1);
+        addPart(new THREE.BoxGeometry(w - 0.02, 0.04, d - 0.02), shelfMat, [
+          0,
+          sy,
+          0,
+        ]);
+        if (t > 0 && t < tiers - 1) {
+          for (let b = 0; b < 5; b++) {
+            const bx = -w * 0.36 + b * 0.18 + (t % 2) * 0.35;
+            const bh = 0.22 + ((b + t) % 3) * 0.04;
+            addPart(
+              new THREE.BoxGeometry(0.05, bh, d * 0.62),
+              b % 2 === 0 ? bookMatA : bookMatB,
+              [bx, sy + 0.02 + bh / 2, 0],
+            );
+          }
+        }
+      }
+      break;
+    }
+    case 'pendant_light': {
+      const span = p.width ?? 1.4;
+      const drop = p.height ?? 0.95;
+      const metalMat = makeMat('aluminum', '#D6B676', -0.2, 0.88);
+      const bulbMat = new THREE.MeshStandardMaterial({
+        color: 0xfff0cc,
+        emissive: new THREE.Color(0xffca7a),
+        emissiveIntensity: 1.6,
+        roughness: 0.25,
+        clippingPlanes,
+      });
+
+      // Ceiling canopy
+      addPart(new THREE.CylinderGeometry(0.18, 0.2, 0.06, 14), metalMat, [
+        0,
+        drop - 0.03,
+        0,
+      ]);
+      // Suspension stem & horizontal luminaire bar
+      addPart(
+        new THREE.CylinderGeometry(0.018, 0.018, drop - 0.2, 8),
+        metalMat,
+        [0, drop * 0.55, 0],
+      );
+      addPart(new THREE.BoxGeometry(span, 0.05, 0.05), metalMat, [
+        0,
+        0.22,
+        0,
+      ]);
+      // 3 Glowing pendant shades & frosted bulbs
+      for (let i = -1; i <= 1; i++) {
+        const px = i * (span * 0.38);
+        addPart(
+          new THREE.CylinderGeometry(0.06, 0.16, 0.14, 14),
+          metalMat,
+          [px, 0.14, 0],
+        );
+        const bulb = addPart(
+          new THREE.SphereGeometry(0.075, 12, 10),
+          bulbMat,
+          [px, 0.06, 0],
+          [0, 0, 0],
+          { noShadow: true, noMerge: true },
+        );
+        if (i === 0) {
+          bulb.userData.practicalLightAnchor = true;
+          bulb.userData.practicalRange = 14;
+        }
+      }
+      break;
+    }
+    case 'floor_lamp': {
+      const h = p.height ?? 1.75;
+      const baseMat = makeMat('marble', '#DEDAD0', 0.0);
+      const brassMat = makeMat('aluminum', '#C9A968', -0.15, 0.88);
+      const shadeMat = makeMat('fabric', '#ECE7DC', -0.1);
+      const bulbMat = new THREE.MeshStandardMaterial({
+        color: 0xfff0cc,
+        emissive: new THREE.Color(0xffc974),
+        emissiveIntensity: 1.5,
+        roughness: 0.3,
+        clippingPlanes,
+      });
+
+      addPart(new THREE.CylinderGeometry(0.2, 0.22, 0.07, 16), baseMat, [
+        0,
+        0.035,
+        0,
+      ]);
+      addPart(
+        new THREE.CylinderGeometry(0.02, 0.025, h - 0.35, 10),
+        brassMat,
+        [0, (h - 0.35) / 2 + 0.07, 0],
+      );
+      addPart(
+        new THREE.CylinderGeometry(0.18, 0.24, 0.32, 18, 1, true),
+        shadeMat,
+        [0, h - 0.16, 0],
+        [0, 0, 0],
+        { noMerge: true },
+      );
+      const bulb = addPart(
+        new THREE.SphereGeometry(0.07, 10, 8),
+        bulbMat,
+        [0, h - 0.18, 0],
+        [0, 0, 0],
+        { noShadow: true, noMerge: true },
+      );
+      bulb.userData.practicalLightAnchor = true;
+      bulb.userData.practicalRange = 10;
+      break;
+    }
+    case 'rug': {
+      const w = p.width ?? 4.2;
+      const d = p.depth ?? 3.0;
+      const rugMat = makeMat();
+      const borderMat = makeMat('fabric', '#6E665C', 0.02);
+      addPart(new THREE.BoxGeometry(w, 0.024, d), borderMat, [0, 0.012, 0]);
+      addPart(new THREE.BoxGeometry(w - 0.24, 0.028, d - 0.24), rugMat, [
+        0,
+        0.014,
+        0,
+      ]);
+      break;
+    }
+    case 'indoor_plant': {
+      const h = p.height ?? 1.85;
+      const potMat = makeMat('concrete', '#7A7872', 0.05);
+      const barkMat = makeMat('oak', '#5E4634', 0.15);
+      const leafMat = makeMat('fabric', '#4F6444', -0.08);
+
+      // Architectural planter cylinder + rim
+      addPart(new THREE.CylinderGeometry(0.28, 0.22, 0.48, 16), potMat, [
+        0,
+        0.24,
+        0,
+      ]);
+      // Trunk + 2 branches
+      addPart(
+        new THREE.CylinderGeometry(0.035, 0.05, h * 0.55, 8),
+        barkMat,
+        [0, 0.45 + h * 0.25, 0],
+      );
+      addPart(
+        new THREE.CylinderGeometry(0.022, 0.03, h * 0.35, 7),
+        barkMat,
+        [0.12, h * 0.68, 0.06],
+        [0.2, 0, -0.45],
+      );
+      addPart(
+        new THREE.CylinderGeometry(0.022, 0.03, h * 0.32, 7),
+        barkMat,
+        [-0.12, h * 0.64, -0.06],
+        [-0.2, 0, 0.42],
+      );
+      // Organic clustered canopy spheres (icosahedrons for crisp faceted foliage)
+      const clusters: Array<[number, number, number, number]> = [
+        [0, h * 0.85, 0, 0.34],
+        [0.22, h * 0.78, 0.12, 0.25],
+        [-0.22, h * 0.74, -0.1, 0.26],
+        [0.06, h * 0.96, -0.12, 0.22],
+      ];
+      for (const [cx, cy, cz, cr] of clusters) {
+        addPart(
+          new THREE.IcosahedronGeometry(cr, 1),
+          leafMat,
+          [cx, cy, cz],
+        );
+      }
+      break;
+    }
+    case 'extruded_cad': {
+      const pts = data.cadPoints || [
+        { x: -1, z: -1 },
+        { x: 1, z: -1 },
+        { x: 1, z: 1 },
+        { x: -1, z: 1 },
+      ];
+      const extrudeH = p.height ?? 2.4;
+      const shape = new THREE.Shape();
+      if (pts.length >= 3) {
+        shape.moveTo(pts[0].x, -pts[0].z);
+        for (let i = 1; i < pts.length; i++) {
+          shape.lineTo(pts[i].x, -pts[i].z);
+        }
+        shape.closePath();
+      }
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: extrudeH,
+        bevelEnabled: true,
+        bevelThickness: 0.02,
+        bevelSize: 0.02,
+        bevelSegments: 1,
+      });
+      geo.rotateX(-Math.PI / 2);
+      addPart(geo, makeMat(), [0, 0, 0]);
+      break;
+    }
+    default: {
+      addPart(new THREE.BoxGeometry(1, 1, 1), makeMat(), [0, 0.5, 0]);
+    }
+  }
+
+  // Batch static sub-parts sharing the same material into single draw calls
+  if (shadingMode !== 'wireframe') {
+    optimizeUnitByMaterial(unit, data.id);
+  }
+
+  return unit;
+}
+
+export function buildSceneObject(
+  data: SceneObjectData,
+  shadingMode: ShadingMode,
+  isSelected: boolean,
+  maxAnisotropy: number,
+  isSoftwareGl: boolean,
+  clippingPlanes: THREE.Plane[] = [],
+  layerVisible = true,
+  materialPool?: Map<string, THREE.Material>,
+): THREE.Group {
+  const root = new THREE.Group();
+  root.name = data.name;
+  root.userData.cadObjectId = data.id;
+  root.visible = data.visible && layerVisible;
+  root.position.set(data.position.x, data.position.y, data.position.z);
+  root.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+  root.scale.set(data.scale.x, data.scale.y, data.scale.z);
+
+  const count = Math.max(
+    1,
+    Math.min(8, Math.round(data.modifiers.arrayCount || 1)),
+  );
+  const mirrorCombos: Array<[number, number]> = [[1, 1]];
+  if (data.modifiers.mirrorX) mirrorCombos.push([-1, 1]);
+  if (data.modifiers.mirrorZ) mirrorCombos.push([1, -1]);
+  if (data.modifiers.mirrorX && data.modifiers.mirrorZ)
+    mirrorCombos.push([-1, -1]);
+
+  let primaryUnit: THREE.Group | null = null;
+  let flippedUnit: THREE.Group | null = null;
+
+  for (let i = 0; i < count; i++) {
+    for (const [mx, mz] of mirrorCombos) {
+      const isFlipped = mx * mz < 0;
+      let unit: THREE.Group;
+      if (isFlipped) {
+        if (!flippedUnit) {
+          flippedUnit = buildSingleUnitGroup(
+            data,
+            shadingMode,
+            isSelected,
+            maxAnisotropy,
+            isSoftwareGl,
+            clippingPlanes,
+            materialPool,
+            true,
+          );
+          unit = flippedUnit;
+        } else {
+          unit = flippedUnit.clone(true);
+        }
+      } else {
+        if (!primaryUnit) {
+          primaryUnit = buildSingleUnitGroup(
+            data,
+            shadingMode,
+            isSelected,
+            maxAnisotropy,
+            isSoftwareGl,
+            clippingPlanes,
+            materialPool,
+            false,
+          );
+          unit = primaryUnit;
+        } else {
+          unit = primaryUnit.clone(true);
+        }
+      }
+
+      unit.position.set(
+        i * data.modifiers.arrayOffsetX,
+        0,
+        i * data.modifiers.arrayOffsetZ,
+      );
+      if (mx === -1 || mz === -1) {
+        unit.scale.set(mx, 1, mz);
+      }
+      root.add(unit);
+    }
+  }
+
+  return root;
+}
+
+export function extractCustomMeshPayload(
+  data: SceneObjectData,
+): CustomMeshPayload {
+  const unit = buildSingleUnitGroup(data, 'solid', false, 1, true);
+  unit.updateMatrixWorld(true);
+
+  const geometries: THREE.BufferGeometry[] = [];
+  unit.traverse((child) => {
+    if ((child as THREE.Mesh).isMesh) {
+      const mesh = child as THREE.Mesh;
+      let g = mesh.geometry.clone();
+      if (g.index) {
+        g = g.toNonIndexed();
+      }
+      g.applyMatrix4(mesh.matrix);
+      g.deleteAttribute('tangent');
+      if (!g.getAttribute('normal')) g.computeVertexNormals();
+      if (!g.getAttribute('uv')) {
+        const count = g.getAttribute('position').count;
+        g.setAttribute(
+          'uv',
+          new THREE.BufferAttribute(new Float32Array(count * 2), 2),
+        );
+      }
+      geometries.push(g);
+    }
+  });
+
+  if (geometries.length === 0) {
+    geometries.push(new THREE.BoxGeometry(1, 1, 1).toNonIndexed());
+  }
+
+  const merged =
+    geometries.length === 1
+      ? geometries[0]
+      : BufferGeometryUtils.mergeGeometries(geometries, false);
+
+  const welded = BufferGeometryUtils.mergeVertices(merged, 1e-4);
+  welded.computeVertexNormals();
+
+  const pos = welded.getAttribute('position');
+  const norm = welded.getAttribute('normal');
+  const uv = welded.getAttribute('uv');
+  const idx = welded.getIndex();
+
+  const payload: CustomMeshPayload = {
+    positions: Array.from(pos.array as Float32Array),
+    normals: norm ? Array.from(norm.array as Float32Array) : undefined,
+    uvs: uv ? Array.from(uv.array as Float32Array) : undefined,
+    indices: idx ? Array.from(idx.array as Uint16Array | Uint32Array) : undefined,
+  };
+
+  geometries.forEach((g) => g.dispose());
+  merged.dispose();
+  welded.dispose();
+
+  return payload;
+}
+
+export function subdivideCustomMesh(
+  payload: CustomMeshPayload,
+): CustomMeshPayload {
+  const srcPos = payload.positions;
+  const indices = payload.indices;
+  const triCount = indices ? indices.length / 3 : srcPos.length / 9;
+  if (triCount > 4500) return payload;
+
+  const newPositions: number[] = [];
+  const getV = (idx: number): [number, number, number] => [
+    srcPos[idx * 3],
+    srcPos[idx * 3 + 1],
+    srcPos[idx * 3 + 2],
+  ];
+  const mid = (
+    a: [number, number, number],
+    b: [number, number, number],
+  ): [number, number, number] => [
+    (a[0] + b[0]) * 0.5,
+    (a[1] + b[1]) * 0.5,
+    (a[2] + b[2]) * 0.5,
+  ];
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indices ? indices[t * 3] : t * 3;
+    const i1 = indices ? indices[t * 3 + 1] : t * 3 + 1;
+    const i2 = indices ? indices[t * 3 + 2] : t * 3 + 2;
+
+    const v0 = getV(i0);
+    const v1 = getV(i1);
+    const v2 = getV(i2);
+    const m01 = mid(v0, v1);
+    const m12 = mid(v1, v2);
+    const m20 = mid(v2, v0);
+
+    newPositions.push(...v0, ...m01, ...m20);
+    newPositions.push(...m01, ...v1, ...m12);
+    newPositions.push(...m20, ...m12, ...v2);
+    newPositions.push(...m01, ...m12, ...m20);
+  }
+
+  const rawGeo = new THREE.BufferGeometry();
+  rawGeo.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(newPositions, 3),
+  );
+  const welded = BufferGeometryUtils.mergeVertices(rawGeo, 1e-4);
+  welded.computeVertexNormals();
+
+  const out: CustomMeshPayload = {
+    positions: Array.from(welded.getAttribute('position').array as Float32Array),
+    normals: Array.from(welded.getAttribute('normal').array as Float32Array),
+    indices: welded.getIndex()
+      ? Array.from(welded.getIndex()!.array as Uint16Array | Uint32Array)
+      : undefined,
+  };
+  rawGeo.dispose();
+  welded.dispose();
+  return out;
+}
+
+export function createObjectTemplate(
+  kind: ObjectKind,
+  position: { x: number; y: number; z: number } = { x: 0, y: 0, z: 0 },
+): SceneObjectData {
+  const names: Record<ObjectKind, string> = {
+    box: 'Cube',
+    cylinder: 'Cylinder',
+    sphere: 'Sphere',
+    cone: 'Cone',
+    torus: 'Torus',
+    plane: 'Slab Plane',
+    wall: 'Arch Wall',
+    door_wall: 'Doorway Wall',
+    column: 'Structural Column',
+    staircase: 'Staircase Flight',
+    spiral_stair: 'Spiral Stair',
+    window_wall: 'Curtain Wall Bay',
+    pavilion_roof: 'Cantilever Roof',
+    gable_roof: 'Gable Roof',
+    archway: 'Masonry Archway',
+    truss: 'Space Truss',
+    gear: 'Spur Gear',
+    sofa: 'Modular Lounge Sofa',
+    dining_table: 'Dining / Conf Set',
+    kitchen_island: 'Kitchen Island Bar',
+    bed: 'Platform Bed Suite',
+    bookshelf: 'Architectural Shelf',
+    pendant_light: 'Pendant Chandelier',
+    floor_lamp: 'Floor Lamp',
+    rug: 'Woven Area Rug',
+    indoor_plant: 'Indoor Planter Tree',
+    extruded_cad: 'Extruded Sketch',
+    custom_mesh: 'Editable Mesh',
+  };
+
+  const defaultParams: Partial<Record<ObjectKind, Record<string, number>>> = {
+    box: { width: 1.6, height: 1.6, depth: 1.6 },
+    cylinder: { radius: 0.75, height: 1.8 },
+    sphere: { radius: 0.9 },
+    cone: { radius: 0.85, height: 1.8 },
+    torus: { radius: 0.85, tube: 0.28 },
+    plane: { width: 4, depth: 4 },
+    wall: { width: 4.0, height: 2.8, depth: 0.28 },
+    door_wall: { width: 3.2, height: 2.8, depth: 0.28 },
+    column: { radius: 0.24, height: 3.0 },
+    staircase: { width: 1.4, height: 2.4, depth: 2.8, steps: 8 },
+    spiral_stair: { radius: 1.35, height: 3.0, steps: 12 },
+    window_wall: { width: 3.6, height: 2.8, depth: 0.24 },
+    pavilion_roof: { width: 6.4, height: 0.28, depth: 5.2 },
+    gable_roof: { width: 5.2, height: 1.6, depth: 4.4 },
+    archway: { width: 3.2, height: 3.0, depth: 0.45 },
+    truss: { width: 6.0, height: 0.85, depth: 0.5 },
+    gear: { teeth: 16, radius: 1.1, height: 0.28 },
+    sofa: { width: 2.8, height: 0.78, depth: 1.05 },
+    dining_table: { width: 2.6, height: 0.76, depth: 1.1 },
+    kitchen_island: { width: 3.0, height: 0.92, depth: 1.15 },
+    bed: { width: 2.1, height: 1.05, depth: 2.3 },
+    bookshelf: { width: 2.4, height: 2.4, depth: 0.42 },
+    pendant_light: { width: 1.4, height: 0.95 },
+    floor_lamp: { height: 1.75 },
+    rug: { width: 4.2, depth: 3.0 },
+    indoor_plant: { height: 1.85 },
+  };
+
+  const layerMap: Partial<Record<ObjectKind, string>> = {
+    wall: 'A-WALL',
+    door_wall: 'A-WALL',
+    archway: 'A-WALL',
+    window_wall: 'A-GLAZ',
+    column: 'A-STRUC',
+    truss: 'A-STRUC',
+    staircase: 'A-STRUC',
+    spiral_stair: 'A-STRUC',
+    pavilion_roof: 'A-ROOF',
+    gable_roof: 'A-ROOF',
+    gear: 'M-MECH',
+    sofa: 'A-INT',
+    dining_table: 'A-INT',
+    kitchen_island: 'A-INT',
+    bed: 'A-INT',
+    bookshelf: 'A-INT',
+    rug: 'A-INT',
+    indoor_plant: 'A-INT',
+    pendant_light: 'A-LITE',
+    floor_lamp: 'A-LITE',
+  };
+
+  const presetMap: Partial<Record<ObjectKind, MaterialConfig['preset']>> = {
+    wall: 'plaster',
+    door_wall: 'plaster',
+    archway: 'brick',
+    column: 'concrete',
+    truss: 'steel',
+    staircase: 'oak',
+    spiral_stair: 'oak',
+    window_wall: 'aluminum',
+    pavilion_roof: 'concrete',
+    gable_roof: 'brick',
+    gear: 'aluminum',
+    sofa: 'fabric',
+    dining_table: 'oak',
+    kitchen_island: 'oak',
+    bed: 'plaster',
+    bookshelf: 'oak',
+    rug: 'fabric',
+    indoor_plant: 'concrete',
+    pendant_light: 'aluminum',
+    floor_lamp: 'fabric',
+    extruded_cad: 'concrete',
+  };
+
+  return {
+    id: nextId(kind),
+    name: names[kind],
+    kind,
+    layer: layerMap[kind] || '0 - Default',
+    visible: true,
+    locked: false,
+    position,
+    rotation: { x: 0, y: 0, z: 0 },
+    scale: { x: 1, y: 1, z: 1 },
+    params: defaultParams[kind] ? { ...defaultParams[kind] } : undefined,
+    material: createDefaultMaterial(presetMap[kind] || 'clay'),
+    modifiers: createDefaultModifiers(),
+  };
+}
+
+export function getPresetScene(presetId: ScenePresetId): SceneObjectData[] {
+  if (presetId === 'blank') return [];
+
+  if (presetId === 'gears') {
+    return [
+      {
+        id: nextId('base'),
+        name: 'Machined Base Plate',
+        kind: 'box',
+        layer: 'M-MECH',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 5.2, height: 0.26, depth: 3.4 },
+        material: createDefaultMaterial('steel'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('gear1'),
+        name: 'Primary Drive Gear (20T)',
+        kind: 'gear',
+        layer: 'M-MECH',
+        visible: true,
+        locked: false,
+        position: { x: -1.1, y: 0.26, z: 0 },
+        rotation: { x: 0, y: 0.08, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { teeth: 20, radius: 1.25, height: 0.34 },
+        material: createDefaultMaterial('aluminum'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('gear2'),
+        name: 'Driven Pinion Gear (12T)',
+        kind: 'gear',
+        layer: 'M-MECH',
+        visible: true,
+        locked: false,
+        position: { x: 0.92, y: 0.26, z: 0 },
+        rotation: { x: 0, y: 0.22, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { teeth: 12, radius: 0.82, height: 0.34 },
+        material: createDefaultMaterial('aluminum'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('shaft'),
+        name: 'Drive Shaft Column',
+        kind: 'column',
+        layer: 'M-MECH',
+        visible: true,
+        locked: false,
+        position: { x: -1.1, y: 0.26, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { radius: 0.2, height: 1.4 },
+        material: createDefaultMaterial('steel'),
+        modifiers: createDefaultModifiers(),
+      },
+    ];
+  }
+
+  if (presetId === 'interior') {
+    return [
+      {
+        id: nextId('floor'),
+        name: 'Oak Loft Floor Slab',
+        kind: 'box',
+        layer: 'A-STRUC',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 10.6, height: 0.22, depth: 8.2 },
+        material: createDefaultMaterial('oak'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('backwall'),
+        name: 'North Marble Feature Wall',
+        kind: 'wall',
+        layer: 'A-WALL',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 0.22, z: -3.9 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 10.6, height: 3.4, depth: 0.28 },
+        material: createDefaultMaterial('marble'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('westglaze'),
+        name: 'West Panorama Glazing',
+        kind: 'window_wall',
+        layer: 'A-GLAZ',
+        visible: true,
+        locked: false,
+        position: { x: -5.15, y: 0.22, z: 0 },
+        rotation: { x: 0, y: Math.PI / 2, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 7.6, height: 3.4, depth: 0.22 },
+        material: createDefaultMaterial('aluminum'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('rug'),
+        name: 'Living Area Rug',
+        kind: 'rug',
+        layer: 'A-INT',
+        visible: true,
+        locked: false,
+        position: { x: -1.8, y: 0.22, z: 0.4 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 4.4, depth: 3.2 },
+        material: createDefaultMaterial('fabric'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('sofa'),
+        name: 'Lounge Sofa',
+        kind: 'sofa',
+        layer: 'A-INT',
+        visible: true,
+        locked: false,
+        position: { x: -1.8, y: 0.22, z: -0.6 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 3.0, height: 0.78, depth: 1.05 },
+        material: createDefaultMaterial('fabric'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('lamp'),
+        name: 'Corner Floor Lamp',
+        kind: 'floor_lamp',
+        layer: 'A-LITE',
+        visible: true,
+        locked: false,
+        position: { x: -3.7, y: 0.22, z: -0.9 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { height: 1.8 },
+        material: createDefaultMaterial('fabric'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('island'),
+        name: 'Kitchen Island Bar',
+        kind: 'kitchen_island',
+        layer: 'A-INT',
+        visible: true,
+        locked: false,
+        position: { x: 2.6, y: 0.22, z: -1.6 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 3.2, height: 0.92, depth: 1.15 },
+        material: createDefaultMaterial('oak'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('dining'),
+        name: 'Oak Dining Set',
+        kind: 'dining_table',
+        layer: 'A-INT',
+        visible: true,
+        locked: false,
+        position: { x: 2.5, y: 0.22, z: 1.6 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 2.6, height: 0.76, depth: 1.1 },
+        material: createDefaultMaterial('oak'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('pendant'),
+        name: 'Dining Pendant Chandelier',
+        kind: 'pendant_light',
+        layer: 'A-LITE',
+        visible: true,
+        locked: false,
+        position: { x: 2.5, y: 2.5, z: 1.6 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 1.6, height: 1.1 },
+        material: createDefaultMaterial('aluminum'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('shelf'),
+        name: 'Feature Bookcase',
+        kind: 'bookshelf',
+        layer: 'A-INT',
+        visible: true,
+        locked: false,
+        position: { x: -1.8, y: 0.22, z: -3.5 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 2.8, height: 2.5, depth: 0.44 },
+        material: createDefaultMaterial('oak'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('plant'),
+        name: 'Ficus Planter',
+        kind: 'indoor_plant',
+        layer: 'A-INT',
+        visible: true,
+        locked: false,
+        position: { x: 4.3, y: 0.22, z: -3.1 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { height: 2.0 },
+        material: createDefaultMaterial('concrete'),
+        modifiers: createDefaultModifiers(),
+      },
+    ];
+  }
+
+  if (presetId === 'tower') {
+    return [
+      {
+        id: nextId('plinth'),
+        name: 'Atrium Foundation',
+        kind: 'box',
+        layer: 'A-STRUC',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 8.2, height: 0.3, depth: 6.4 },
+        material: createDefaultMaterial('concrete'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('arch'),
+        name: 'West Brick Arcade',
+        kind: 'archway',
+        layer: 'A-WALL',
+        visible: true,
+        locked: false,
+        position: { x: -2.2, y: 0.3, z: 2.2 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 3.4, height: 3.2, depth: 0.45 },
+        material: createDefaultMaterial('brick'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('door'),
+        name: 'Entry Portal Wall',
+        kind: 'door_wall',
+        layer: 'A-WALL',
+        visible: true,
+        locked: false,
+        position: { x: 1.6, y: 0.3, z: 2.2 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 3.6, height: 3.2, depth: 0.3 },
+        material: createDefaultMaterial('plaster'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('spiral'),
+        name: 'Atrium Spiral Stair',
+        kind: 'spiral_stair',
+        layer: 'A-STRUC',
+        visible: true,
+        locked: false,
+        position: { x: -1.4, y: 0.3, z: -0.6 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { radius: 1.35, height: 3.2, steps: 12 },
+        material: createDefaultMaterial('oak'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('truss'),
+        name: 'Long-Span Steel Truss',
+        kind: 'truss',
+        layer: 'A-STRUC',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 3.5, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 7.4, height: 0.85, depth: 0.48 },
+        material: createDefaultMaterial('steel'),
+        modifiers: {
+          ...createDefaultModifiers(),
+          arrayCount: 2,
+          arrayOffsetX: 0,
+          arrayOffsetZ: 2.0,
+        },
+      },
+      {
+        id: nextId('gable'),
+        name: 'Gable Roof Crown',
+        kind: 'gable_roof',
+        layer: 'A-ROOF',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 4.35, z: 0.2 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 7.8, height: 1.8, depth: 5.6 },
+        material: createDefaultMaterial('brick'),
+        modifiers: createDefaultModifiers(),
+      },
+    ];
+  }
+
+  if (presetId === 'pavilion') {
+    return [
+      {
+        id: nextId('plinth'),
+        name: 'Foundation Plinth',
+        kind: 'box',
+        layer: 'A-STRUC',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 7.4, height: 0.24, depth: 6.0 },
+        material: createDefaultMaterial('concrete'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('backwall'),
+        name: 'North Core Wall',
+        kind: 'door_wall',
+        layer: 'A-WALL',
+        visible: true,
+        locked: false,
+        position: { x: -0.6, y: 0.24, z: -2.4 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 5.4, height: 2.9, depth: 0.3 },
+        material: createDefaultMaterial('plaster'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('curtain'),
+        name: 'South Curtain Glazing',
+        kind: 'window_wall',
+        layer: 'A-GLAZ',
+        visible: true,
+        locked: false,
+        position: { x: -0.2, y: 0.24, z: 2.0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 3.8, height: 2.9, depth: 0.22 },
+        material: createDefaultMaterial('aluminum'),
+        modifiers: createDefaultModifiers(),
+      },
+      {
+        id: nextId('roof'),
+        name: 'Cantilever Roof Canopy',
+        kind: 'pavilion_roof',
+        layer: 'A-ROOF',
+        visible: true,
+        locked: false,
+        position: { x: 0, y: 3.14, z: -0.1 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        params: { width: 7.4, height: 0.3, depth: 5.6 },
+        material: createDefaultMaterial('concrete'),
+        modifiers: createDefaultModifiers(),
+      },
+    ];
+  }
+
+  // Default: Grand 3-Story Modern Atrium Commercial Complex + Furnished Interior
+  return [
+    {
+      id: nextId('plaza'),
+      name: 'Granite Podium Plaza',
+      kind: 'box',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 0, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 17.6, height: 0.38, depth: 13.2 },
+      material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('plaza_steps'),
+      name: 'Plaza Entrance Steps',
+      kind: 'staircase',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 0, z: 7.2 },
+      rotation: { x: 0, y: Math.PI, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 5.6, height: 0.38, depth: 1.4, steps: 3 },
+      material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+    // Level 1 (Ground Floor, y = 0.38, height = 3.4m)
+    {
+      id: nextId('l1_col_south'),
+      name: 'South Perimeter Columns',
+      kind: 'column',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: -6.8, y: 0.38, z: 4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { radius: 0.24, height: 10.2 },
+      material: createDefaultMaterial('steel'),
+      modifiers: {
+        ...createDefaultModifiers(),
+        arrayCount: 4,
+        arrayOffsetX: 4.53,
+        arrayOffsetZ: 0,
+      },
+    },
+    {
+      id: nextId('l1_col_north'),
+      name: 'North Core Columns',
+      kind: 'column',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: -6.8, y: 0.38, z: -4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { radius: 0.24, height: 10.2 },
+      material: createDefaultMaterial('steel'),
+      modifiers: {
+        ...createDefaultModifiers(),
+        arrayCount: 4,
+        arrayOffsetX: 4.53,
+        arrayOffsetZ: 0,
+      },
+    },
+    {
+      id: nextId('l1_core_north'),
+      name: 'L1 North Masonry Core',
+      kind: 'wall',
+      layer: 'A-WALL',
+      visible: true,
+      locked: false,
+      position: { x: -1.5, y: 0.38, z: -4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 10.6, height: 3.4, depth: 0.34 },
+      material: createDefaultMaterial('brick'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_portal'),
+      name: 'L1 Main Lobby Portal',
+      kind: 'door_wall',
+      layer: 'A-WALL',
+      visible: true,
+      locked: false,
+      position: { x: 4.2, y: 0.38, z: 4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 5.2, height: 3.4, depth: 0.3 },
+      material: createDefaultMaterial('plaster'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_glaze_south'),
+      name: 'L1 South Atrium Glazing',
+      kind: 'window_wall',
+      layer: 'A-GLAZ',
+      visible: true,
+      locked: false,
+      position: { x: -2.6, y: 0.38, z: 4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 8.4, height: 3.4, depth: 0.24 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_glaze_west'),
+      name: 'L1 West Curtain Facade',
+      kind: 'window_wall',
+      layer: 'A-GLAZ',
+      visible: true,
+      locked: false,
+      position: { x: -6.8, y: 0.38, z: 0 },
+      rotation: { x: 0, y: Math.PI / 2, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 9.4, height: 3.4, depth: 0.24 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_spiral'),
+      name: 'Atrium Grand Spiral Stair',
+      kind: 'spiral_stair',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: 4.6, y: 0.38, z: -1.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { radius: 1.55, height: 3.4, steps: 14 },
+      material: createDefaultMaterial('oak'),
+      modifiers: createDefaultModifiers(),
+    },
+    // L1 Interior Design Suite
+    {
+      id: nextId('l1_rug'),
+      name: 'L1 Lobby Lounge Rug',
+      kind: 'rug',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: -3.2, y: 0.38, z: 1.4 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 4.6, depth: 3.4 },
+      material: createDefaultMaterial('fabric'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_sofa'),
+      name: 'L1 Reception Lounge Sofa',
+      kind: 'sofa',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: -3.2, y: 0.38, z: 0.5 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 3.2, height: 0.78, depth: 1.1 },
+      material: createDefaultMaterial('fabric'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_lamp'),
+      name: 'L1 Lounge Floor Lamp',
+      kind: 'floor_lamp',
+      layer: 'A-LITE',
+      visible: true,
+      locked: false,
+      position: { x: -5.3, y: 0.38, z: 0.3 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 1.85 },
+      material: createDefaultMaterial('fabric'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_conf'),
+      name: 'L1 Studio Conference Table',
+      kind: 'dining_table',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: 0.9, y: 0.38, z: 1.5 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 2.8, height: 0.76, depth: 1.15 },
+      material: createDefaultMaterial('oak'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_pendant'),
+      name: 'L1 Lobby Chandelier',
+      kind: 'pendant_light',
+      layer: 'A-LITE',
+      visible: true,
+      locked: false,
+      position: { x: 0.9, y: 2.65, z: 1.5 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 1.8, height: 1.15 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l1_plant'),
+      name: 'L1 Atrium Ficus Planter',
+      kind: 'indoor_plant',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: -5.6, y: 0.38, z: -3.5 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 2.1 },
+      material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+    // Level 2 Slab & Facade (y = 3.78, height = 3.3m)
+    {
+      id: nextId('l2_slab'),
+      name: 'Level 2 Cantilever Slab',
+      kind: 'box',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 3.78, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 15.6, height: 0.28, depth: 10.6 },
+      material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l2_glaze_south'),
+      name: 'L2 South Curtain Wall',
+      kind: 'window_wall',
+      layer: 'A-GLAZ',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 4.06, z: 4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 13.6, height: 3.2, depth: 0.22 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l2_wall_east'),
+      name: 'L2 East Brick Wing',
+      kind: 'wall',
+      layer: 'A-WALL',
+      visible: true,
+      locked: false,
+      position: { x: 6.8, y: 4.06, z: 0 },
+      rotation: { x: 0, y: Math.PI / 2, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 9.6, height: 3.2, depth: 0.32 },
+      material: createDefaultMaterial('brick'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l2_glaze_west'),
+      name: 'L2 West Curtain Wall',
+      kind: 'window_wall',
+      layer: 'A-GLAZ',
+      visible: true,
+      locked: false,
+      position: { x: -6.8, y: 4.06, z: 0 },
+      rotation: { x: 0, y: Math.PI / 2, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 9.6, height: 3.2, depth: 0.22 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l2_island'),
+      name: 'L2 Studio Kitchen Island',
+      kind: 'kitchen_island',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: -2.4, y: 4.06, z: -1.6 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 3.2, height: 0.92, depth: 1.15 },
+      material: createDefaultMaterial('oak'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l2_pendant'),
+      name: 'L2 Executive Pendant',
+      kind: 'pendant_light',
+      layer: 'A-LITE',
+      visible: true,
+      locked: false,
+      position: { x: -2.4, y: 6.15, z: -1.6 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 1.6, height: 1.05 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l2_shelf'),
+      name: 'L2 Design Library Shelf',
+      kind: 'bookshelf',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: 3.4, y: 4.06, z: -3.6 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 2.8, height: 2.4, depth: 0.44 },
+      material: createDefaultMaterial('oak'),
+      modifiers: createDefaultModifiers(),
+    },
+    // Level 3 Sky Gallery & Roof Crown (y = 7.26 -> 11.4m)
+    {
+      id: nextId('l3_slab'),
+      name: 'Level 3 Gallery Slab',
+      kind: 'box',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: -0.6, y: 7.26, z: -0.2 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 14.2, height: 0.28, depth: 10.4 },
+      material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l3_glaze_south'),
+      name: 'L3 Penthouse Glazing',
+      kind: 'window_wall',
+      layer: 'A-GLAZ',
+      visible: true,
+      locked: false,
+      position: { x: -0.6, y: 7.54, z: 4.6 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 12.6, height: 3.0, depth: 0.22 },
+      material: createDefaultMaterial('aluminum'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l3_wall_north'),
+      name: 'L3 Clerestory Plaster Wall',
+      kind: 'wall',
+      layer: 'A-WALL',
+      visible: true,
+      locked: false,
+      position: { x: -0.6, y: 7.54, z: -4.8 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 13.6, height: 3.0, depth: 0.3 },
+      material: createDefaultMaterial('plaster'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('l3_bed'),
+      name: 'L3 Penthouse Suite Bed',
+      kind: 'bed',
+      layer: 'A-INT',
+      visible: true,
+      locked: false,
+      position: { x: -2.8, y: 7.54, z: -2.4 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 2.2, height: 1.05, depth: 2.3 },
+      material: createDefaultMaterial('plaster'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('roof_truss'),
+      name: 'Roof Space Truss Array',
+      kind: 'truss',
+      layer: 'A-STRUC',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 10.54, z: -3.2 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 15.0, height: 0.78, depth: 0.48 },
+      material: createDefaultMaterial('steel'),
+      modifiers: {
+        ...createDefaultModifiers(),
+        arrayCount: 3,
+        arrayOffsetX: 0,
+        arrayOffsetZ: 3.2,
+      },
+    },
+    {
+      id: nextId('roof_crown'),
+      name: 'Penthouse Cantilever Roof',
+      kind: 'pavilion_roof',
+      layer: 'A-ROOF',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 11.32, z: 0 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 16.4, height: 0.38, depth: 11.8 },
+      material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+  ];
+}

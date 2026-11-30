@@ -1,0 +1,6 @@
+{
+  "name": "FormaCAD — WebGL 3D & Architectural CAD Studio",
+  "description": "Lightweight, cross-device WebGL 3D modeling and architectural CAD drafting studio for phones, tablets, and desktop browsers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
