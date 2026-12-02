@@ -9,6 +9,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { sampleEntitySegments } from '../engine/cad2dKernel';
 import {
   exportPngSnapshot,
   exportSceneToGLB,
@@ -40,10 +41,12 @@ import {
   ShadingMode,
   SunSimulationConfig,
   TerrainConfig,
+  ThemeMode,
   TransformTool,
   Vec3Tuple,
   WorkspaceMode,
 } from '../types/cad';
+import { Cad2DBlock, Cad2DEntity } from '../types/cad2d';
 
 export interface ViewportHandle {
   exportOBJ: () => void;
@@ -51,7 +54,9 @@ export interface ViewportHandle {
   exportGLB: () => Promise<void>;
   exportPNG: () => void;
   setCameraPreset: (preset: CameraPreset) => void;
-  focusSelected: () => void;
+  orbitByDelta: (dx: number, dy: number) => void;
+  getCameraQuaternion: () => [number, number, number, number];
+  focusSelected: (targetId?: string) => void;
   finishDraftPolyline: () => void;
   cancelDraft: () => void;
 }
@@ -77,8 +82,12 @@ export interface ProjectedMeasurement {
 
 interface ViewportCanvasProps {
   objects: SceneObjectData[];
+  entities2d?: Cad2DEntity[];
+  blocks2d?: Cad2DBlock[];
   layers: CadLayer[];
   selectedId: string | null;
+  theme: ThemeMode;
+  hudHidden?: boolean;
   workspaceMode: WorkspaceMode;
   transformTool: TransformTool;
   editSubMode: EditSubMode;
@@ -116,6 +125,12 @@ interface ViewportCanvasProps {
   onDraftHudUpdate: (info: DraftHudInfo) => void;
   onStatsUpdate: (stats: SceneStats) => void;
   onAdvanceSunTime: (dtHours: number) => void;
+  onCameraOrientation?: (q: [number, number, number, number]) => void;
+  onContextMenu?: (
+    clientX: number,
+    clientY: number,
+    objectId: string | null,
+  ) => void;
 }
 
 const _vec3A = new THREE.Vector3();
@@ -191,6 +206,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       measureGroup: THREE.Group;
       editHandlesGroup: THREE.Group;
       sectionHelperGroup: THREE.Group;
+      underlay2dGroup: THREE.Group;
       sculptRing: THREE.Mesh;
       vertexGizmoAnchor: THREE.Object3D;
       objectMap: Map<string, THREE.Group>;
@@ -205,8 +221,12 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       rebuildTerrain: () => void;
       rebuildEditHandles: () => void;
       rebuildMeasurements: () => void;
+      rebuild2dUnderlay: () => void;
       updateEnvironmentAndSection: () => void;
+      applyThemeAndPerformance: () => void;
+      syncTransformViewport: () => void;
       animateCameraTo: (pos: THREE.Vector3, target: THREE.Vector3) => void;
+      orbitByDelta: (dx: number, dy: number) => void;
       draftPoints: THREE.Vector3[];
       measureStart: THREE.Vector3 | null;
       hoverPoint: THREE.Vector3 | null;
@@ -321,25 +341,28 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       shadowGround.receiveShadow = true;
       scene.add(shadowGround);
 
-      // Blender-style neutral dark grid (zero blue)
+      // Blender-style neutral grid (updated dynamically for dark/light themes)
       const gridGroup = new THREE.Group();
-      const majorGrid = new THREE.GridHelper(64, 64, 0x3d3d3d, 0x2a2a2a);
-      const minorGrid = new THREE.GridHelper(28, 112, 0x303030, 0x242424);
+      let majorGrid = new THREE.GridHelper(64, 64, 0x3d3d3d, 0x2a2a2a);
+      let minorGrid = new THREE.GridHelper(28, 112, 0x303030, 0x242424);
       minorGrid.position.y = -0.002;
-      [majorGrid, minorGrid].forEach((g) => {
+      const configureGridOffsets = (g: THREE.GridHelper) => {
         const mats = Array.isArray(g.material) ? g.material : [g.material];
         mats.forEach((m) => {
           m.polygonOffset = true;
           m.polygonOffsetFactor = 1;
           m.polygonOffsetUnits = 1;
         });
-      });
+      };
+      configureGridOffsets(majorGrid);
+      configureGridOffsets(minorGrid);
       gridGroup.add(minorGrid);
       gridGroup.add(majorGrid);
       scene.add(gridGroup);
 
       // Clean muted X (red), Y (green), Z (warm stone) axis lines
       const axesGroup = new THREE.Group();
+      let zAxisLine: THREE.Line | null = null;
       const makeAxisLine = (
         from: [number, number, number],
         to: [number, number, number],
@@ -354,12 +377,13 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           new THREE.LineBasicMaterial({
             color,
             transparent: true,
-            opacity: 0.72,
+            opacity: 0.78,
           }),
         );
       };
       axesGroup.add(makeAxisLine([-32, 0.005, 0], [32, 0.005, 0], 0xd9534f));
-      axesGroup.add(makeAxisLine([0, 0.005, -32], [0, 0.005, 32], 0xa3a3a3));
+      zAxisLine = makeAxisLine([0, 0.005, -32], [0, 0.005, 32], 0xa3a3a3);
+      axesGroup.add(zAxisLine);
       axesGroup.add(makeAxisLine([0, 0, 0], [0, 6, 0], 0x5cb85c));
       scene.add(axesGroup);
 
@@ -380,6 +404,9 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
 
       const sectionHelperGroup = new THREE.Group();
       scene.add(sectionHelperGroup);
+
+      const underlay2dGroup = new THREE.Group();
+      scene.add(underlay2dGroup);
 
       const sculptRing = new THREE.Mesh(
         new THREE.RingGeometry(0.92, 1.0, 28),
@@ -453,7 +480,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       controls.dampingFactor = 0.08;
       controls.maxDistance = 140;
       controls.minDistance = 1.2;
-      controls.maxPolarAngle = Math.PI * 0.495;
+      controls.maxPolarAngle = Math.PI * 0.96;
       controls.target.set(0, 3.2, 0);
       controls.touches = {
         ONE: THREE.TOUCH.ROTATE,
@@ -505,14 +532,160 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         frameId = window.setTimeout(poll, 5);
       }
 
+      const getLayoutMode = () => {
+        const { viewportLayout, quadView } = propsRef.current.cadSettings;
+        return viewportLayout || (quadView ? 'quad' : 'single');
+      };
+
+      const syncOrthoFrustumForAspect = (
+        cam: THREE.OrthographicCamera,
+        asp: number,
+      ) => {
+        const dist = Math.max(2, cam.position.distanceTo(controls.target));
+        const fSize = Math.max(
+          4,
+          2 * dist * Math.tan(THREE.MathUtils.degToRad(perspCam.fov * 0.5)),
+        );
+        cam.left = (-fSize * asp) / 2;
+        cam.right = (fSize * asp) / 2;
+        cam.top = fSize / 2;
+        cam.bottom = -fSize / 2;
+        cam.updateProjectionMatrix();
+      };
+
+      const getUserPaneCssRect = (cw: number, ch: number) => {
+        const layout = getLayoutMode();
+        const hw = Math.floor(cw / 2);
+        const hh = Math.floor(ch / 2);
+        if (layout === 'dual') {
+          return { left: hw, top: 0, w: cw - hw, h: ch };
+        }
+        if (layout === 'quad') {
+          return { left: hw, top: 0, w: cw - hw, h: ch - hh };
+        }
+        return { left: 0, top: 0, w: cw, h: ch };
+      };
+
+      const syncTransformViewport = () => {
+        const cw = container.clientWidth || width;
+        const ch = container.clientHeight || height;
+        const layout = getLayoutMode();
+        const hw = Math.floor(cw / 2);
+        const hh = Math.floor(ch / 2);
+        if (layout === 'dual') {
+          transformControls.viewport = new THREE.Vector4(hw, 0, cw - hw, ch);
+        } else if (layout === 'quad') {
+          transformControls.viewport = new THREE.Vector4(
+            hw,
+            hh,
+            cw - hw,
+            ch - hh,
+          );
+        } else {
+          transformControls.viewport = null;
+        }
+      };
+
+      const resolvePaneAtClientPos = (clientX: number, clientY: number) => {
+        const rect = renderer.domElement.getBoundingClientRect();
+        const cw = rect.width || container.clientWidth || width;
+        const ch = rect.height || container.clientHeight || height;
+        const relX = clientX - rect.left;
+        const relY = clientY - rect.top;
+        const layout = getLayoutMode();
+        const hw = Math.floor(cw / 2);
+        const hh = Math.floor(ch / 2);
+
+        let paneLeft = 0;
+        let paneTop = 0;
+        let paneW = cw;
+        let paneH = ch;
+        let paneCam: THREE.Camera = activeCam;
+
+        if (layout === 'dual') {
+          if (relX < hw) {
+            paneLeft = 0;
+            paneTop = 0;
+            paneW = hw;
+            paneH = ch;
+            paneCam = quadTopCam;
+          } else {
+            paneLeft = hw;
+            paneTop = 0;
+            paneW = cw - hw;
+            paneH = ch;
+            paneCam = activeCam;
+          }
+        } else if (layout === 'quad') {
+          const topPaneH = ch - hh;
+          if (relX < hw && relY < topPaneH) {
+            paneLeft = 0;
+            paneTop = 0;
+            paneW = hw;
+            paneH = topPaneH;
+            paneCam = quadTopCam;
+          } else if (relX < hw && relY >= topPaneH) {
+            paneLeft = 0;
+            paneTop = topPaneH;
+            paneW = hw;
+            paneH = hh;
+            paneCam = quadFrontCam;
+          } else if (relX >= hw && relY >= topPaneH) {
+            paneLeft = hw;
+            paneTop = topPaneH;
+            paneW = cw - hw;
+            paneH = hh;
+            paneCam = quadRightCam;
+          } else {
+            paneLeft = hw;
+            paneTop = 0;
+            paneW = cw - hw;
+            paneH = topPaneH;
+            paneCam = activeCam;
+          }
+        }
+
+        const paneAsp = paneW / Math.max(1, paneH);
+        if (paneCam === activeCam && layout !== 'single') {
+          if (paneCam instanceof THREE.PerspectiveCamera) {
+            paneCam.aspect = paneAsp;
+            paneCam.updateProjectionMatrix();
+          } else if (paneCam instanceof THREE.OrthographicCamera) {
+            syncOrthoFrustumForAspect(paneCam, paneAsp);
+          }
+        } else if (paneCam instanceof THREE.OrthographicCamera && paneCam !== activeCam) {
+          paneCam.left = (-quadFrustum * paneAsp) / 2;
+          paneCam.right = (quadFrustum * paneAsp) / 2;
+          paneCam.top = quadFrustum / 2;
+          paneCam.bottom = -quadFrustum / 2;
+          paneCam.updateProjectionMatrix();
+        }
+
+        _pointer.x = ((relX - paneLeft) / Math.max(1, paneW)) * 2 - 1;
+        _pointer.y = -((relY - paneTop) / Math.max(1, paneH)) * 2 + 1;
+        return paneCam;
+      };
+
       const updateProjectedMeasurements = () => {
-        const { measurements, cadSettings } = propsRef.current;
-        if (measurements.length === 0 || cadSettings.quadView) {
+        const { measurements } = propsRef.current;
+        if (measurements.length === 0) {
           setProjectedMeasures((prev) => (prev.length === 0 ? prev : []));
           return;
         }
         const cw = container.clientWidth || width;
         const ch = container.clientHeight || height;
+        const pane = getUserPaneCssRect(cw, ch);
+        const paneAsp = pane.w / Math.max(1, pane.h);
+        const fullAsp = cw / Math.max(1, ch);
+        if (pane.w !== cw || pane.h !== ch) {
+          if (activeCam instanceof THREE.PerspectiveCamera) {
+            activeCam.aspect = paneAsp;
+            activeCam.updateProjectionMatrix();
+          } else if (activeCam instanceof THREE.OrthographicCamera) {
+            syncOrthoFrustumForAspect(activeCam, paneAsp);
+          }
+        }
+
         const next: ProjectedMeasurement[] = measurements.map((m) => {
           _vec3A.set(
             (m.start.x + m.end.x) * 0.5,
@@ -520,28 +693,65 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             (m.start.z + m.end.z) * 0.5,
           );
           _vec3A.project(activeCam);
-          const visible = _vec3A.z < 1 && _vec3A.z > -1;
-          const x = ((_vec3A.x + 1) / 2) * cw;
-          const y = ((-_vec3A.y + 1) / 2) * ch;
+          const visible =
+            _vec3A.z < 1 &&
+            _vec3A.z > -1 &&
+            _vec3A.x >= -1 &&
+            _vec3A.x <= 1 &&
+            _vec3A.y >= -1 &&
+            _vec3A.y <= 1;
+          const x = pane.left + ((_vec3A.x + 1) / 2) * pane.w;
+          const y = pane.top + ((-_vec3A.y + 1) / 2) * pane.h;
           const dx = Math.abs(m.end.x - m.start.x);
           const dy = Math.abs(m.end.y - m.start.y);
           const dz = Math.abs(m.end.z - m.start.z);
           const distance = Math.hypot(dx, dy, dz);
           return { id: m.id, x, y, visible, distance, dx, dy, dz };
         });
+
+        if (pane.w !== cw || pane.h !== ch) {
+          if (activeCam instanceof THREE.PerspectiveCamera) {
+            activeCam.aspect = fullAsp;
+            activeCam.updateProjectionMatrix();
+          } else if (activeCam instanceof THREE.OrthographicCamera) {
+            syncOrthoFrustumForAspect(activeCam, fullAsp);
+          }
+        }
         setProjectedMeasures(next);
+      };
+
+      const lastQuat: [number, number, number, number] = [0, 0, 0, 1];
+      const syncNavCubeOrientation = (force = false) => {
+        const cb = propsRef.current.onCameraOrientation;
+        if (!cb) return;
+        const q = activeCam.quaternion;
+        if (
+          force ||
+          Math.abs(q.x - lastQuat[0]) > 0.0005 ||
+          Math.abs(q.y - lastQuat[1]) > 0.0005 ||
+          Math.abs(q.z - lastQuat[2]) > 0.0005 ||
+          Math.abs(q.w - lastQuat[3]) > 0.0005
+        ) {
+          lastQuat[0] = q.x;
+          lastQuat[1] = q.y;
+          lastQuat[2] = q.z;
+          lastQuat[3] = q.w;
+          cb([q.x, q.y, q.z, q.w]);
+        }
       };
 
       const renderScene = () => {
         const cw = container.clientWidth || width;
         const ch = container.clientHeight || height;
-        const { quadView } = propsRef.current.cadSettings;
+        const layout = getLayoutMode();
 
         if (sunGizmo.group.visible) {
           sunGizmo.orbGroup.lookAt(activeCam.position);
         }
 
-        if (!quadView) {
+        syncNavCubeOrientation();
+
+        if (layout === 'single') {
           renderer.setScissorTest(false);
           renderer.setViewport(0, 0, cw, ch);
           renderer.render(scene, activeCam);
@@ -550,26 +760,93 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
 
         const hw = Math.floor(cw / 2);
         const hh = Math.floor(ch / 2);
+        const fullAsp = cw / Math.max(1, ch);
         const wasGizmoVisible = gizmoHelper.visible;
         renderer.setScissorTest(true);
 
+        if (layout === 'dual') {
+          const paneAspLeft = hw / Math.max(1, ch);
+          const paneAspRight = (cw - hw) / Math.max(1, ch);
+
+          quadTopCam.left = (-quadFrustum * paneAspLeft) / 2;
+          quadTopCam.right = (quadFrustum * paneAspLeft) / 2;
+          quadTopCam.top = quadFrustum / 2;
+          quadTopCam.bottom = -quadFrustum / 2;
+          quadTopCam.updateProjectionMatrix();
+
+          gizmoHelper.visible = false;
+          renderer.setViewport(0, 0, hw, ch);
+          renderer.setScissor(0, 0, hw, ch);
+          renderer.render(scene, quadTopCam);
+
+          gizmoHelper.visible = wasGizmoVisible;
+          if (activeCam instanceof THREE.PerspectiveCamera) {
+            activeCam.aspect = paneAspRight;
+            activeCam.updateProjectionMatrix();
+          } else if (activeCam instanceof THREE.OrthographicCamera) {
+            syncOrthoFrustumForAspect(activeCam, paneAspRight);
+          }
+          renderer.setViewport(hw, 0, cw - hw, ch);
+          renderer.setScissor(hw, 0, cw - hw, ch);
+          renderer.render(scene, activeCam);
+
+          if (activeCam instanceof THREE.PerspectiveCamera) {
+            activeCam.aspect = fullAsp;
+            activeCam.updateProjectionMatrix();
+          } else if (activeCam instanceof THREE.OrthographicCamera) {
+            syncOrthoFrustumForAspect(activeCam, fullAsp);
+          }
+          renderer.setScissorTest(false);
+          return;
+        }
+
+        const updateQuadCamAspect = (
+          qc: THREE.OrthographicCamera,
+          pw: number,
+          ph: number,
+        ) => {
+          const asp = pw / Math.max(1, ph);
+          qc.left = (-quadFrustum * asp) / 2;
+          qc.right = (quadFrustum * asp) / 2;
+          qc.top = quadFrustum / 2;
+          qc.bottom = -quadFrustum / 2;
+          qc.updateProjectionMatrix();
+        };
+
         gizmoHelper.visible = false;
+        updateQuadCamAspect(quadTopCam, hw, ch - hh);
         renderer.setViewport(0, hh, hw, ch - hh);
         renderer.setScissor(0, hh, hw, ch - hh);
         renderer.render(scene, quadTopCam);
 
+        updateQuadCamAspect(quadFrontCam, hw, hh);
         renderer.setViewport(0, 0, hw, hh);
         renderer.setScissor(0, 0, hw, hh);
         renderer.render(scene, quadFrontCam);
 
+        updateQuadCamAspect(quadRightCam, cw - hw, hh);
         renderer.setViewport(hw, 0, cw - hw, hh);
         renderer.setScissor(hw, 0, cw - hw, hh);
         renderer.render(scene, quadRightCam);
 
         gizmoHelper.visible = wasGizmoVisible;
+        const userAsp = (cw - hw) / Math.max(1, ch - hh);
+        if (activeCam instanceof THREE.PerspectiveCamera) {
+          activeCam.aspect = userAsp;
+          activeCam.updateProjectionMatrix();
+        } else if (activeCam instanceof THREE.OrthographicCamera) {
+          syncOrthoFrustumForAspect(activeCam, userAsp);
+        }
         renderer.setViewport(hw, hh, cw - hw, ch - hh);
         renderer.setScissor(hw, hh, cw - hw, ch - hh);
         renderer.render(scene, activeCam);
+
+        if (activeCam instanceof THREE.PerspectiveCamera) {
+          activeCam.aspect = fullAsp;
+          activeCam.updateProjectionMatrix();
+        } else if (activeCam instanceof THREE.OrthographicCamera) {
+          syncOrthoFrustumForAspect(activeCam, fullAsp);
+        }
 
         renderer.setScissorTest(false);
       };
@@ -628,6 +905,12 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
               lambda,
               dt,
             );
+            if (activeCam instanceof THREE.OrthographicCamera) {
+              const cw = container.clientWidth || width;
+              const ch = container.clientHeight || height;
+              activeCam.zoom = 1;
+              syncOrthoFrustumForAspect(activeCam, cw / Math.max(1, ch));
+            }
             if (
               activeCam.position.distanceTo(camTargetPos) < 0.02 &&
               controls.target.distanceTo(camTargetLook) < 0.02
@@ -635,6 +918,11 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
               activeCam.position.copy(camTargetPos);
               controls.target.copy(camTargetLook);
               camAnimActive = false;
+              if (activeCam instanceof THREE.OrthographicCamera) {
+                const cw = container.clientWidth || width;
+                const ch = container.clientHeight || height;
+                syncOrthoFrustumForAspect(activeCam, cw / Math.max(1, ch));
+              }
             } else {
               keepAnimating = true;
             }
@@ -750,12 +1038,35 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         requestRender();
       };
 
+      const orbitByDelta = (dx: number, dy: number) => {
+        camAnimActive = false;
+        const offset = activeCam.position.clone().sub(controls.target);
+        const spherical = new THREE.Spherical().setFromVector3(offset);
+        spherical.theta -= dx * 0.0085;
+        spherical.phi = THREE.MathUtils.clamp(
+          spherical.phi - dy * 0.0085,
+          0.08,
+          Math.PI * 0.94,
+        );
+        offset.setFromSpherical(spherical);
+        activeCam.position.copy(controls.target).add(offset);
+        activeCam.lookAt(controls.target);
+        controls.update();
+        syncNavCubeOrientation(true);
+        requestRender();
+      };
+
       controls.addEventListener('start', () => {
         camAnimActive = false;
       });
       controls.addEventListener('change', requestRender);
 
       const objectMap = new Map<string, THREE.Group>();
+      const objectSignatures = new Map<string, string>();
+      const objectCustomMeshRefs = new Map<
+        string,
+        CustomMeshPayload | undefined
+      >();
       const osnapPoints: THREE.Vector3[] = [];
       let isDraggingGizmo = false;
 
@@ -883,9 +1194,62 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         lines: THREE.LineSegments;
       }> = [];
 
+      let lastThemeGrid: ThemeMode | null = null;
+
+      const applyThemeAndPerformance = () => {
+        const { theme, cadSettings, sunConfig } = propsRef.current;
+        const perf = cadSettings.performanceMode || 'auto';
+        const dpr =
+          isSoftwareGl || perf === 'low'
+            ? 1
+            : perf === 'balanced'
+              ? Math.min(window.devicePixelRatio || 1, 1.25)
+              : Math.min(window.devicePixelRatio || 1, 1.5);
+        renderer.setPixelRatio(dpr);
+        const allowShadows =
+          !isSoftwareGl && perf !== 'low' && sunConfig.shadowsEnabled;
+        renderer.shadowMap.enabled = allowShadows;
+        keyLight.castShadow = allowShadows;
+        controls.enableDamping = !isSoftwareGl && perf !== 'low';
+        renderer.shadowMap.needsUpdate = true;
+
+        if (lastThemeGrid !== theme) {
+          lastThemeGrid = theme;
+          if (zAxisLine) {
+            (zAxisLine.material as THREE.LineBasicMaterial).color.setHex(
+              theme === 'light' ? 0x6b7280 : 0xa3a3a3,
+            );
+          }
+          gridGroup.remove(minorGrid);
+          gridGroup.remove(majorGrid);
+          disposeObjectTree(minorGrid);
+          disposeObjectTree(majorGrid);
+          majorGrid = new THREE.GridHelper(
+            64,
+            64,
+            theme === 'light' ? 0xb4b4b0 : 0x3d3d3d,
+            theme === 'light' ? 0xcfcfcb : 0x2a2a2a,
+          );
+          minorGrid = new THREE.GridHelper(
+            28,
+            112,
+            theme === 'light' ? 0xc8c8c4 : 0x303030,
+            theme === 'light' ? 0xdadad6 : 0x242424,
+          );
+          minorGrid.position.y = -0.002;
+          configureGridOffsets(majorGrid);
+          configureGridOffsets(minorGrid);
+          gridGroup.add(minorGrid);
+          gridGroup.add(majorGrid);
+        }
+      };
+
       const updateEnvironmentAndSection = () => {
-        const { sunConfig } = propsRef.current;
+        const { sunConfig, theme, cadSettings } = propsRef.current;
         const solar = computeSolarState(sunConfig);
+        const perf = cadSettings.performanceMode || 'auto';
+        const allowShadows =
+          !isSoftwareGl && perf !== 'low' && sunConfig.shadowsEnabled;
 
         renderer.toneMappingExposure = sunConfig.exposure;
         scene.environmentIntensity = sunConfig.envIntensity;
@@ -893,20 +1257,22 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         keyLight.position.copy(solar.position);
         keyLight.color.copy(solar.sunColor);
         keyLight.intensity = solar.sunIntensity;
-        keyLight.castShadow = !isSoftwareGl && sunConfig.shadowsEnabled;
+        keyLight.castShadow = allowShadows;
         keyLight.shadow.radius = sunConfig.shadowSoftness;
 
         hemiLight.color.copy(solar.skyColor);
         hemiLight.groundColor.copy(solar.groundBounceColor);
         hemiLight.intensity = solar.hemiIntensity;
 
-        scene.background = solar.backgroundColor;
-        sceneFog.color.copy(solar.backgroundColor);
+        const bgColor = sunConfig.skyAtmosphere
+          ? solar.backgroundColor
+          : new THREE.Color(theme === 'light' ? 0xe7e7e5 : 0x1d1d1d);
+        scene.background = bgColor;
+        sceneFog.color.copy(bgColor);
 
         updateSkyDome(skyDome, solar, sunConfig.skyAtmosphere);
         updateSunGizmo(sunGizmo, sunConfig, solar, activeCam.position);
 
-        // Scale warm practical indoor PointLights cleanly with time-of-day & user slider
         const duskBoost = THREE.MathUtils.lerp(1.5, 0.75, solar.dayFactor);
         const practicalIntensity =
           6.5 * sunConfig.interiorLightIntensity * duskBoost;
@@ -1075,65 +1441,127 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       };
 
       const rebuildObjects = () => {
-        const { objects, layers, shadingMode } = propsRef.current;
+        const { objects, layers, shadingMode, cadSettings } = propsRef.current;
 
         const layerMap = new Map(layers.map((l) => [l.id, l]));
         const clippingPlanes = getActiveClippingPlanes();
+        const sectionKey = `${cadSettings.sectionAxis}:${cadSettings.sectionOffset}`;
+        const activeIds = new Set(objects.map((o) => o.id));
 
         clearSelectionEdges();
         transformControls.detach();
-        objectMap.forEach((grp) => {
-          sceneContentGroup.remove(grp);
-          disposeObjectTree(grp);
-        });
-        objectMap.clear();
-        osnapPoints.length = 0;
 
+        // Remove deleted objects cleanly
+        Array.from(objectMap.keys()).forEach((existingId) => {
+          if (!activeIds.has(existingId)) {
+            const oldGrp = objectMap.get(existingId);
+            if (oldGrp) {
+              sceneContentGroup.remove(oldGrp);
+              disposeObjectTree(oldGrp);
+            }
+            objectMap.delete(existingId);
+            objectSignatures.delete(existingId);
+            objectCustomMeshRefs.delete(existingId);
+          }
+        });
+
+        osnapPoints.length = 0;
         let totalVertices = 0;
         let totalTriangles = 0;
+        let anyGeometryChanged = false;
 
         for (const objData of objects) {
           const layerInfo = layerMap.get(objData.layer);
           const layerVisible = layerInfo ? layerInfo.visible : true;
 
-          const grp = buildSceneObject(
-            objData,
+          const geomSignature = JSON.stringify({
+            kind: objData.kind,
             shadingMode,
-            false,
-            maxAnisotropy,
-            isSoftwareGl,
-            clippingPlanes,
-            layerVisible,
-            materialPool,
-          );
+            sectionKey,
+            material: objData.material,
+            modifiers: objData.modifiers,
+            params: objData.params,
+            cadPoints: objData.cadPoints,
+          });
 
-          if (shadingMode === 'technical') {
-            const techEdgeMat = new THREE.LineBasicMaterial({
-              color: 0xa8a8a8,
-              transparent: true,
-              opacity: 0.65,
-            });
-            const edgeGroups: Array<{
-              parent: THREE.Object3D;
-              lines: THREE.LineSegments;
-            }> = [];
-            grp.traverse((child) => {
-              if ((child as THREE.Mesh).isMesh) {
-                const m = child as THREE.Mesh;
-                const edges = new THREE.EdgesGeometry(m.geometry, 20);
-                const lines = new THREE.LineSegments(edges, techEdgeMat);
-                lines.position.copy(m.position);
-                lines.rotation.copy(m.rotation);
-                lines.scale.copy(m.scale);
-                lines.userData.isEdgeOverlay = true;
-                if (m.parent) edgeGroups.push({ parent: m.parent, lines });
-              }
-            });
-            edgeGroups.forEach(({ parent, lines }) => parent.add(lines));
+          const existingGrp = objectMap.get(objData.id);
+          const prevSig = objectSignatures.get(objData.id);
+          const prevMeshRef = objectCustomMeshRefs.get(objData.id);
+
+          let grp: THREE.Group;
+          if (
+            existingGrp &&
+            prevSig === geomSignature &&
+            prevMeshRef === objData.customMesh
+          ) {
+            // Fast path: update transform & visibility in O(1) without rebuilding geometry
+            grp = existingGrp;
+            grp.position.set(
+              objData.position.x,
+              objData.position.y,
+              objData.position.z,
+            );
+            grp.rotation.set(
+              objData.rotation.x,
+              objData.rotation.y,
+              objData.rotation.z,
+            );
+            grp.scale.set(objData.scale.x, objData.scale.y, objData.scale.z);
+            grp.visible = objData.visible && layerVisible;
+            grp.userData.locked = objData.locked;
+          } else {
+            anyGeometryChanged = true;
+            if (existingGrp) {
+              sceneContentGroup.remove(existingGrp);
+              disposeObjectTree(existingGrp);
+            }
+            grp = buildSceneObject(
+              objData,
+              shadingMode,
+              false,
+              maxAnisotropy,
+              isSoftwareGl,
+              clippingPlanes,
+              layerVisible,
+              materialPool,
+            );
+
+            if (shadingMode === 'technical') {
+              const techEdgeMat = new THREE.LineBasicMaterial({
+                color: 0xa8a8a8,
+                transparent: true,
+                opacity: 0.65,
+              });
+              const edgeGroups: Array<{
+                parent: THREE.Object3D;
+                lines: THREE.LineSegments;
+              }> = [];
+              grp.traverse((child) => {
+                if ((child as THREE.Mesh).isMesh) {
+                  const m = child as THREE.Mesh;
+                  const edges = new THREE.EdgesGeometry(m.geometry, 20);
+                  const lines = new THREE.LineSegments(edges, techEdgeMat);
+                  lines.position.copy(m.position);
+                  lines.rotation.copy(m.rotation);
+                  lines.scale.copy(m.scale);
+                  lines.userData.isEdgeOverlay = true;
+                  if (m.parent) edgeGroups.push({ parent: m.parent, lines });
+                }
+              });
+              edgeGroups.forEach(({ parent, lines }) => parent.add(lines));
+            }
+
+            sceneContentGroup.add(grp);
+            objectMap.set(objData.id, grp);
+            objectSignatures.set(objData.id, geomSignature);
+            objectCustomMeshRefs.set(objData.id, objData.customMesh);
           }
 
           grp.traverse((child) => {
-            if ((child as THREE.Mesh).isMesh) {
+            if (
+              (child as THREE.Mesh).isMesh &&
+              !child.userData?.isEdgeOverlay
+            ) {
               const g = (child as THREE.Mesh).geometry;
               const posAttr = g.getAttribute('position');
               if (posAttr) totalVertices += posAttr.count;
@@ -1141,9 +1569,6 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
               else if (posAttr) totalTriangles += posAttr.count / 3;
             }
           });
-
-          sceneContentGroup.add(grp);
-          objectMap.set(objData.id, grp);
 
           if (grp.visible) {
             grp.updateMatrixWorld(true);
@@ -1213,7 +1638,9 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           triangles: Math.round(totalTriangles),
         };
         pendingDrawCallSync = true;
-        renderer.shadowMap.needsUpdate = true;
+        if (anyGeometryChanged || objects.length > 0) {
+          renderer.shadowMap.needsUpdate = true;
+        }
 
         updateSelectionAndGizmo();
       };
@@ -1339,6 +1766,53 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             tick.position.copy(pt);
             measureGroup.add(tick);
           }
+        }
+        requestRender();
+      };
+
+      const rebuild2dUnderlay = () => {
+        while (underlay2dGroup.children.length > 0) {
+          const ch = underlay2dGroup.children[0];
+          underlay2dGroup.remove(ch);
+          disposeObjectTree(ch);
+        }
+        const {
+          entities2d,
+          blocks2d,
+          cadSettings: cs,
+          layers: layerList,
+        } = propsRef.current;
+        if (!cs.show2dUnderlay || !entities2d || entities2d.length === 0) {
+          requestRender();
+          return;
+        }
+        const hiddenLayers = new Set(
+          layerList.filter((l) => !l.visible).map((l) => l.id),
+        );
+        const verts: number[] = [];
+        const blks = blocks2d || [];
+        for (const ent of entities2d) {
+          if (hiddenLayers.has(ent.layer)) continue;
+          const segs = sampleEntitySegments(ent, blks, 20);
+          for (const [a, b] of segs) {
+            verts.push(a.x, 0.025, a.y, b.x, 0.025, b.y);
+          }
+        }
+        if (verts.length >= 6) {
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute(
+            'position',
+            new THREE.Float32BufferAttribute(verts, 3),
+          );
+          const lines = new THREE.LineSegments(
+            geo,
+            new THREE.LineBasicMaterial({
+              color: 0xe87d24,
+              transparent: true,
+              opacity: 0.72,
+            }),
+          );
+          underlay2dGroup.add(lines);
         }
         requestRender();
       };
@@ -1553,8 +2027,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         clientX: number,
         clientY: number,
       ): THREE.Vector3 | null => {
-        getPointerNdc(clientX, clientY);
-        raycaster.setFromCamera(_pointer, activeCam);
+        const paneCam = resolvePaneAtClientPos(clientX, clientY);
+        raycaster.setFromCamera(_pointer, paneCam);
         const hit = new THREE.Vector3();
         if (raycaster.ray.intersectPlane(_groundPlane, hit)) {
           hit.y = 0;
@@ -1567,8 +2041,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         clientX: number,
         clientY: number,
       ): THREE.Vector3 | null => {
-        getPointerNdc(clientX, clientY);
-        raycaster.setFromCamera(_pointer, activeCam);
+        const paneCam = resolvePaneAtClientPos(clientX, clientY);
+        raycaster.setFromCamera(_pointer, paneCam);
         const hits = raycaster.intersectObjects(
           sceneContentGroup.children,
           true,
@@ -1612,8 +2086,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             sculptRing.visible = false;
             return;
           }
-          getPointerNdc(e.clientX, e.clientY);
-          raycaster.setFromCamera(_pointer, activeCam);
+          const paneCam = resolvePaneAtClientPos(e.clientX, e.clientY);
+          raycaster.setFromCamera(_pointer, paneCam);
           const hits = raycaster.intersectObject(target.mesh, false);
           const hit = hits[0];
           const face = hit?.face;
@@ -1705,8 +2179,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         if (propsRef.current.workspaceMode === 'sculpt') {
           const target = getSelectedSculptMesh();
           if (target) {
-            getPointerNdc(e.clientX, e.clientY);
-            raycaster.setFromCamera(_pointer, activeCam);
+            const paneCam = resolvePaneAtClientPos(e.clientX, e.clientY);
+            raycaster.setFromCamera(_pointer, paneCam);
             const hits = raycaster.intersectObject(target.mesh, false);
             if (hits.length > 0) {
               isSculpting = true;
@@ -1766,8 +2240,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         } = propsRef.current;
 
         if (workspaceMode === 'object') {
-          getPointerNdc(e.clientX, e.clientY);
-          raycaster.setFromCamera(_pointer, activeCam);
+          const paneCam = resolvePaneAtClientPos(e.clientX, e.clientY);
+          raycaster.setFromCamera(_pointer, paneCam);
           const hits = raycaster.intersectObjects(
             sceneContentGroup.children,
             true,
@@ -1791,8 +2265,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         }
 
         if (workspaceMode === 'edit') {
-          getPointerNdc(e.clientX, e.clientY);
-          raycaster.setFromCamera(_pointer, activeCam);
+          const paneCam = resolvePaneAtClientPos(e.clientX, e.clientY);
+          raycaster.setFromCamera(_pointer, paneCam);
 
           if (editSubMode === 'vertex') {
             const hits = raycaster.intersectObjects(
@@ -1919,9 +2393,36 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         }
       };
 
+      const onContextMenuEvent = (e: MouseEvent) => {
+        e.preventDefault();
+        const paneCam = resolvePaneAtClientPos(e.clientX, e.clientY);
+        raycaster.setFromCamera(_pointer, paneCam);
+        const hits = raycaster.intersectObjects(
+          sceneContentGroup.children,
+          true,
+        );
+        const meshHit = hits.find((h) => (h.object as THREE.Mesh).isMesh);
+        let foundId: string | null = null;
+        if (meshHit) {
+          let curr: THREE.Object3D | null = meshHit.object;
+          while (curr) {
+            if (curr.userData.cadObjectId) {
+              foundId = curr.userData.cadObjectId;
+              break;
+            }
+            curr = curr.parent;
+          }
+        }
+        if (foundId) {
+          propsRef.current.onSelectObject(foundId);
+        }
+        propsRef.current.onContextMenu?.(e.clientX, e.clientY, foundId);
+      };
+
       renderer.domElement.addEventListener('pointermove', onPointerMove);
       renderer.domElement.addEventListener('pointerdown', onPointerDown);
       renderer.domElement.addEventListener('pointerup', onPointerUp);
+      renderer.domElement.addEventListener('contextmenu', onContextMenuEvent);
 
       const handleResize = () => {
         if (!container) return;
@@ -1932,13 +2433,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         perspCam.aspect = asp;
         perspCam.updateProjectionMatrix();
 
-        const dist = orthoCam.position.distanceTo(controls.target);
-        const fSize = Math.max(4, dist * 0.75);
-        orthoCam.left = (-fSize * asp) / 2;
-        orthoCam.right = (fSize * asp) / 2;
-        orthoCam.top = fSize / 2;
-        orthoCam.bottom = -fSize / 2;
-        orthoCam.updateProjectionMatrix();
+        syncOrthoFrustumForAspect(orthoCam, asp);
 
         [quadTopCam, quadFrontCam, quadRightCam].forEach((qc) => {
           qc.left = (-quadFrustum * asp) / 2;
@@ -1948,6 +2443,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           qc.updateProjectionMatrix();
         });
 
+        syncTransformViewport();
         renderer.setSize(w, h);
         requestRender();
       };
@@ -1981,6 +2477,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         measureGroup,
         editHandlesGroup,
         sectionHelperGroup,
+        underlay2dGroup,
         sculptRing,
         vertexGizmoAnchor,
         objectMap,
@@ -1995,8 +2492,12 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         rebuildTerrain,
         rebuildEditHandles,
         rebuildMeasurements,
+        rebuild2dUnderlay,
         updateEnvironmentAndSection,
+        applyThemeAndPerformance,
+        syncTransformViewport,
         animateCameraTo,
+        orbitByDelta,
         draftPoints,
         measureStart,
         hoverPoint,
@@ -2006,12 +2507,16 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         finishPolyline,
       };
 
+      applyThemeAndPerformance();
+      syncTransformViewport();
       updateEnvironmentAndSection();
       updateSectionHelper();
       rebuildTerrain();
       rebuildObjects();
       rebuildMeasurements();
+      rebuild2dUnderlay();
       startSimLoopIfNeeded();
+      syncNavCubeOrientation(true);
 
       if (!isSoftwareGl) {
         renderer.compile(scene, activeCam);
@@ -2029,6 +2534,10 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         renderer.domElement.removeEventListener('pointermove', onPointerMove);
         renderer.domElement.removeEventListener('pointerdown', onPointerDown);
         renderer.domElement.removeEventListener('pointerup', onPointerUp);
+        renderer.domElement.removeEventListener(
+          'contextmenu',
+          onContextMenuEvent,
+        );
         renderer.domElement.removeEventListener(
           'webglcontextlost',
           handleContextLost,
@@ -2121,8 +2630,14 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           const w = container?.clientWidth || window.innerWidth;
           const h = container?.clientHeight || window.innerHeight;
           const asp = w / Math.max(1, h);
-          const dist = newCam.position.distanceTo(eng.controls.target);
-          const fSize = Math.max(4, dist * 0.75);
+          const dist = Math.max(2, newCam.position.distanceTo(eng.controls.target));
+          const fSize = Math.max(
+            4,
+            2 *
+              dist *
+              Math.tan(THREE.MathUtils.degToRad(eng.perspCam.fov * 0.5)),
+          );
+          newCam.zoom = 1;
           newCam.left = (-fSize * asp) / 2;
           newCam.right = (fSize * asp) / 2;
           newCam.top = fSize / 2;
@@ -2132,9 +2647,12 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         eng.activeCam = newCam;
         eng.controls.object = newCam;
         eng.transformControls.camera = newCam;
+        eng.controls.update();
       }
 
+      eng.syncTransformViewport();
       eng.rebuildDraftPreview();
+      eng.requestRender();
     }, [
       props.workspaceMode,
       props.draftTool,
@@ -2160,19 +2678,42 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       props.cadSettings.sectionOffset,
     ]);
 
-    // Sync Sun & Lighting Rig when sunConfig changes
+    // Sync Theme & Hardware Performance Profile cleanly (avoids running every solar tick)
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.applyThemeAndPerformance();
+      eng.requestRender();
+    }, [
+      props.theme,
+      props.cadSettings.performanceMode,
+      props.sunConfig.shadowsEnabled,
+    ]);
+
+    // Sync Sun & Lighting Rig
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
       eng.updateEnvironmentAndSection();
       eng.startSimLoopIfNeeded();
-    }, [props.sunConfig]);
+    }, [props.sunConfig, props.theme]);
 
     useEffect(() => {
       const eng = engineRef.current;
       if (!eng) return;
       eng.rebuildMeasurements();
     }, [props.measurements]);
+
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.rebuild2dUnderlay();
+    }, [
+      props.entities2d,
+      props.blocks2d,
+      props.cadSettings.show2dUnderlay,
+      props.layers,
+    ]);
 
     useImperativeHandle(ref, () => ({
       exportOBJ: () => {
@@ -2199,21 +2740,38 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           eng.animateCameraTo(new THREE.Vector3(22, 13.5, 24), target);
         } else if (preset === 'top') {
           eng.animateCameraTo(
-            new THREE.Vector3(0, 32, 0.01),
+            new THREE.Vector3(0, 34, 0.01),
+            new THREE.Vector3(0, 0, 0),
+          );
+        } else if (preset === 'bottom') {
+          eng.animateCameraTo(
+            new THREE.Vector3(0, -28, 0.01),
             new THREE.Vector3(0, 0, 0),
           );
         } else if (preset === 'front') {
           eng.animateCameraTo(new THREE.Vector3(0, 4.8, 28), target);
+        } else if (preset === 'back') {
+          eng.animateCameraTo(new THREE.Vector3(0, 4.8, -28), target);
+        } else if (preset === 'left') {
+          eng.animateCameraTo(new THREE.Vector3(-28, 4.8, 0), target);
         } else if (preset === 'right') {
           eng.animateCameraTo(new THREE.Vector3(28, 4.8, 0), target);
         } else if (preset === 'iso') {
           eng.animateCameraTo(new THREE.Vector3(22, 19, 22), target);
         }
       },
-      focusSelected: () => {
+      orbitByDelta: (dx: number, dy: number) => {
+        engineRef.current?.orbitByDelta(dx, dy);
+      },
+      getCameraQuaternion: () => {
+        const q = engineRef.current?.activeCam.quaternion;
+        return q ? [q.x, q.y, q.z, q.w] : [0, 0, 0, 1];
+      },
+      focusSelected: (targetId?: string) => {
         const eng = engineRef.current;
-        if (!eng || !propsRef.current.selectedId) return;
-        const grp = eng.objectMap.get(propsRef.current.selectedId);
+        const focusId = targetId ?? propsRef.current.selectedId;
+        if (!eng || !focusId) return;
+        const grp = eng.objectMap.get(focusId);
         if (!grp) return;
         const box = new THREE.Box3().setFromObject(grp);
         const center = new THREE.Vector3();
@@ -2237,58 +2795,95 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       },
     }));
 
+    const activeLayout =
+      props.cadSettings.viewportLayout ||
+      (props.cadSettings.quadView ? 'quad' : 'single');
+
     return (
-      <div className="relative w-full h-full overflow-hidden bg-[#1D1D1D]">
+      <div className="relative w-full h-full overflow-hidden bg-[var(--cad-bg)]">
         <div ref={mountRef} className="w-full h-full cad-canvas-container" />
 
-        {/* Quad View Split Dividers & Minimalist Labels */}
-        {props.cadSettings.quadView && (
+        {/* Dual View Split Divider & Labels */}
+        {activeLayout === 'dual' && (
           <div className="pointer-events-none absolute inset-0 z-10">
-            <div className="absolute inset-y-0 left-1/2 w-px bg-white/15" />
-            <div className="absolute inset-x-0 top-1/2 h-px bg-white/15" />
-            <span className="absolute top-2 left-2 text-[10px] font-mono text-[#B8B8B8]">
+            <div className="absolute inset-y-0 left-1/2 w-px bg-black/25 dark:bg-white/15" />
+            <span
+              className={`absolute top-2 ${
+                props.hudHidden ? 'left-3' : 'left-3 md:left-14'
+              } text-[10px] font-mono text-[var(--cad-text-muted)]`}
+            >
+              Top Orthographic Plan
+            </span>
+            <span className="absolute top-2 left-[calc(50%+8px)] text-[10px] font-mono text-[var(--cad-accent)]">
+              User 3D Perspective
+            </span>
+          </div>
+        )}
+
+        {/* Quad View Split Dividers & Minimalist Labels */}
+        {activeLayout === 'quad' && (
+          <div className="pointer-events-none absolute inset-0 z-10">
+            <div className="absolute inset-y-0 left-1/2 w-px bg-black/25 dark:bg-white/15" />
+            <div className="absolute inset-x-0 top-1/2 h-px bg-black/25 dark:bg-white/15" />
+            <span
+              className={`absolute top-2 ${
+                props.hudHidden ? 'left-3' : 'left-3 md:left-14'
+              } text-[10px] font-mono text-[var(--cad-text-muted)]`}
+            >
               Top Orthographic
             </span>
-            <span className="absolute top-2 left-[calc(50%+8px)] text-[10px] font-mono text-[#E87D24]">
+            <span className="absolute top-2 left-[calc(50%+8px)] text-[10px] font-mono text-[var(--cad-accent)]">
               User Perspective
             </span>
-            <span className="absolute top-[calc(50%+8px)] left-2 text-[10px] font-mono text-[#B8B8B8]">
+            <span className="absolute top-[calc(50%+8px)] left-3 text-[10px] font-mono text-[var(--cad-text-muted)]">
               Front Orthographic
             </span>
-            <span className="absolute top-[calc(50%+8px)] left-[calc(50%+8px)] text-[10px] font-mono text-[#B8B8B8]">
+            <span className="absolute top-[calc(50%+8px)] left-[calc(50%+8px)] text-[10px] font-mono text-[var(--cad-text-muted)]">
               Right Orthographic
             </span>
           </div>
         )}
 
-        {/* Projected 3D CAD Measurement Callouts (unboxed, zero pills) */}
+        {/* Projected 3D CAD & Laser Survey Measurement Callouts (unboxed, zero pills) */}
         <div className="pointer-events-none absolute inset-0 overflow-hidden z-10">
-          {projectedMeasures.map(
-            (m) =>
-              m.visible && (
-                <div
-                  key={m.id}
-                  style={{
-                    transform: `translate(-50%, -50%) translate(${m.x}px, ${m.y}px)`,
-                  }}
-                  className="absolute left-0 top-0 px-1.5 py-0.5 rounded bg-[#1D1D1D]/95 border border-[#E87D24]/60 text-[11px] font-mono-tabular text-[#E5E5E5] whitespace-nowrap"
-                >
-                  {props.cadSettings.units === 'mm'
-                    ? `${(m.distance * 1000).toFixed(0)} mm`
-                    : props.cadSettings.units === 'cm'
-                      ? `${(m.distance * 100).toFixed(1)} cm`
-                      : `${m.distance.toFixed(2)} m`}
-                </div>
-              ),
-          )}
+          {projectedMeasures.map((m) => {
+            if (!m.visible) return null;
+            const fmtLen =
+              props.cadSettings.units === 'mm'
+                ? `${(m.distance * 1000).toFixed(0)} mm`
+                : props.cadSettings.units === 'cm'
+                  ? `${(m.distance * 100).toFixed(1)} cm`
+                  : `${m.distance.toFixed(2)} m`;
+            const horiz = Math.hypot(m.dx, m.dz);
+            const hasSlope = Math.abs(m.dy) > 0.02;
+            const slopePct = horiz > 0.02 ? (m.dy / horiz) * 100 : 0;
+            const gradeDeg = (Math.atan2(m.dy, Math.max(0.001, horiz)) * 180) / Math.PI;
+            return (
+              <div
+                key={m.id}
+                style={{
+                  transform: `translate(-50%, -50%) translate(${m.x}px, ${m.y}px)`,
+                }}
+                className="absolute left-0 top-0 px-1.5 py-0.5 rounded bg-[var(--cad-bg)]/95 border border-[var(--cad-accent)]/60 text-[11px] font-mono-tabular text-[var(--cad-text)] whitespace-nowrap"
+              >
+                <span>{fmtLen}</span>
+                {hasSlope && (
+                  <span className="ml-1.5 text-[10px] text-[var(--cad-accent)]">
+                    ΔY:{m.dy >= 0 ? '+' : ''}
+                    {m.dy.toFixed(2)}m · {slopePct.toFixed(1)}% ({gradeDeg.toFixed(1)}°)
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {contextLost && (
-          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[#1D1D1D] text-[#E5E5E5] p-6 text-center">
+          <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[var(--cad-bg)] text-[var(--cad-text)] p-6 text-center">
             <p className="text-sm font-semibold">
               WebGL Graphics Context Paused
             </p>
-            <p className="mt-1 text-xs text-[#9E9E9E] max-w-sm">
+            <p className="mt-1 text-xs text-[var(--cad-text-muted)] max-w-sm">
               Your browser reclaimed GPU memory. Reload or return to this tab to
               restore the 3D viewport.
             </p>

@@ -1,12 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownToLine,
+  BarChart3,
+  Building2,
   ChevronDown,
   Copy,
   Crosshair,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Grid2x2Plus,
+  History as HistoryIcon,
   Layers,
   Lock,
   Minus,
@@ -24,12 +29,20 @@ import {
   Wind,
   X,
 } from 'lucide-react';
+import {
+  computeObjectQuantities,
+  computeProjectBOQ,
+  DEFAULT_BUILDING_LEVELS,
+  detectConstructionClashes,
+} from '../engine/constructionEngine';
 import { MATERIAL_PRESETS } from '../engine/proceduralTextures';
 import { computeSolarState } from '../engine/terrainEngine';
 import {
   CadLayer,
   CadSettings,
+  HistoryEntry,
   MaterialPresetId,
+  PerformanceMode,
   SceneObjectData,
   SculptBrush,
   SectionAxis,
@@ -39,8 +52,17 @@ import {
   WorkspaceMode,
 } from '../types/cad';
 
+export type InspectorTab =
+  | 'properties'
+  | 'outliner'
+  | 'simulations'
+  | 'bim'
+  | 'history';
+
 interface InspectorDrawerProps {
   open: boolean;
+  width: number;
+  activeTab: InspectorTab;
   objects: SceneObjectData[];
   layers: CadLayer[];
   selectedObject: SceneObjectData | null;
@@ -52,6 +74,10 @@ interface InspectorDrawerProps {
   terrainConfig: TerrainConfig;
   sunConfig: SunSimulationConfig;
   measurementCount: number;
+  history: HistoryEntry[];
+  historyIndex: number;
+  onChangeWidth: (w: number) => void;
+  onChangeTab: (t: InspectorTab) => void;
   onClose: () => void;
   onSelectObject: (id: string) => void;
   onFocusObject: (id: string) => void;
@@ -75,10 +101,11 @@ interface InspectorDrawerProps {
   onUpdateSunConfig: (patch: Partial<SunSimulationConfig>) => void;
   onDropObjectsToTerrain: () => void;
   onClearMeasurements: () => void;
+  onJumpHistory: (index: number) => void;
   onRunCommand: (cmd: string) => string;
+  onExportBOQ?: () => void;
+  onContextMenuObject?: (x: number, y: number, id: string) => void;
 }
-
-type InspectorTab = 'properties' | 'outliner' | 'simulations';
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -92,6 +119,8 @@ export function formatSolarTime(hours: number): string {
 
 export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   open,
+  width,
+  activeTab: tab,
   objects,
   layers,
   selectedObject,
@@ -103,6 +132,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   terrainConfig,
   sunConfig,
   measurementCount,
+  history,
+  historyIndex,
+  onChangeWidth,
+  onChangeTab: setTab,
   onClose,
   onSelectObject,
   onFocusObject,
@@ -119,13 +152,37 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onUpdateSunConfig,
   onDropObjectsToTerrain,
   onClearMeasurements,
+  onJumpHistory,
   onRunCommand,
+  onExportBOQ,
+  onContextMenuObject,
 }) => {
-  const [tab, setTab] = useState<InspectorTab>('properties');
   const [searchQuery, setSearchQuery] = useState('');
   const [newLayerName, setNewLayerName] = useState('');
   const [cmdInput, setCmdInput] = useState('');
   const [cmdFeedback, setCmdFeedback] = useState<string | null>(null);
+  const cleanupResizeRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupResizeRef.current?.();
+    };
+  }, []);
+
+  const selectedQuantities = useMemo(
+    () => (selectedObject ? computeObjectQuantities(selectedObject) : null),
+    [selectedObject],
+  );
+
+  const projectBOQ = useMemo(
+    () => (open && tab === 'bim' ? computeProjectBOQ(objects) : null),
+    [open, tab, objects],
+  );
+
+  const projectClashes = useMemo(
+    () => (open && tab === 'bim' ? detectConstructionClashes(objects) : []),
+    [open, tab, objects],
+  );
 
   if (!open) return null;
 
@@ -147,6 +204,28 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
     setCmdInput('');
   };
 
+  const startResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    cleanupResizeRef.current?.();
+    const startX = e.clientX;
+    const startW = width;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = 'col-resize';
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(270, Math.min(440, startW + (startX - ev.clientX)));
+      onChangeWidth(next);
+    };
+    const cleanup = () => {
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      cleanupResizeRef.current = null;
+    };
+    cleanupResizeRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+  };
+
   return (
     <>
       <div
@@ -155,39 +234,51 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
         aria-hidden="true"
       />
 
-      <aside className="fixed lg:static inset-x-0 bottom-0 lg:inset-auto z-40 w-full lg:w-80 max-h-[70vh] lg:max-h-none lg:h-full bg-[#242424] border-t lg:border-t-0 lg:border-l border-[#383838] rounded-t-xl lg:rounded-none flex flex-col shrink-0 shadow-2xl lg:shadow-none">
+      <aside
+        style={{ '--insp-w': `${width}px` } as React.CSSProperties}
+        className="fixed lg:relative inset-x-0 bottom-0 lg:inset-auto z-40 w-full lg:w-[var(--insp-w)] max-h-[70vh] lg:max-h-none lg:h-full bg-[var(--cad-panel)] border-t lg:border-t-0 lg:border-l border-[var(--cad-border)] rounded-t-xl lg:rounded-none flex flex-col shrink-0 shadow-2xl lg:shadow-none"
+      >
+        {/* Left Edge Resize Handle on Desktop */}
+        <div
+          onMouseDown={startResize}
+          title="Drag to resize inspector"
+          className="hidden lg:block absolute top-0 left-0 bottom-0 w-1 cursor-col-resize hover:bg-[var(--cad-accent)]/60 transition-colors z-10"
+        />
+
         {/* Mobile drag handle */}
         <div className="lg:hidden flex items-center justify-between px-4 pt-2 pb-1">
           <div className="w-8" />
-          <div className="w-10 h-1 rounded-sm bg-[#4A4A4A]" />
+          <div className="w-10 h-1 rounded-sm bg-[var(--cad-border-strong)]" />
           <button
             type="button"
             onClick={onClose}
             aria-label="Close Inspector"
-            className="w-8 h-8 flex items-center justify-center rounded text-[#9A9A9A] hover:text-white"
+            className="w-8 h-8 flex items-center justify-center rounded text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]"
           >
             <ChevronDown className="w-4 h-4" />
           </button>
         </div>
 
         {/* Blender Panel Tab Bar */}
-        <div className="flex items-center justify-between px-2.5 py-2 border-b border-[#383838]">
-          <div className="grid grid-cols-3 gap-px w-full bg-[#1A1A1A] p-0.5 rounded border border-[#343434]">
+        <div className="flex items-center justify-between px-2.5 py-2 border-b border-[var(--cad-border)]">
+          <div className="grid grid-cols-5 gap-px w-full bg-[var(--cad-surface)] p-0.5 rounded border border-[var(--cad-border)]">
             {(
               [
-                { id: 'properties', label: 'Properties' },
-                { id: 'outliner', label: 'Outliner' },
-                { id: 'simulations', label: 'Sim & CAD' },
+                { id: 'properties', label: 'Props' },
+                { id: 'outliner', label: 'Scene' },
+                { id: 'simulations', label: 'Sim' },
+                { id: 'bim', label: 'BOQ' },
+                { id: 'history', label: 'Hist' },
               ] as const
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
-                className={`py-1 px-2 rounded-[2px] text-[11px] font-medium transition-colors whitespace-nowrap ${
+                className={`py-1 px-1 rounded-[2px] text-[11px] font-medium transition-colors whitespace-nowrap ${
                   tab === t.id
-                    ? 'bg-[#363636] text-[#E87D24] font-semibold'
-                    : 'text-[#9A9A9A] hover:text-[#E5E5E5]'
+                    ? 'bg-[var(--cad-surface-alt)] text-[var(--cad-accent)] font-semibold'
+                    : 'text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]'
                 }`}
               >
                 {t.label}
@@ -198,20 +289,69 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             type="button"
             onClick={onClose}
             title="Collapse Panel"
-            className="hidden lg:flex ml-2 w-7 h-7 items-center justify-center rounded text-[#9A9A9A] hover:text-white hover:bg-[#333333] shrink-0"
+            className="hidden lg:flex ml-2 w-7 h-7 items-center justify-center rounded text-[var(--cad-text-muted)] hover:text-[var(--cad-text)] hover:bg-[var(--cad-hover)] shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
         {/* Scrollable Panel Content */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-4 pb-safe">
+        <div className="flex-1 overflow-y-auto p-3 space-y-4 pb-safe text-[var(--cad-text)]">
+          {tab === 'history' && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold flex items-center gap-1.5">
+                  <HistoryIcon className="w-3.5 h-3.5 text-[var(--cad-accent)]" />
+                  <span>Operation Timeline ({history.length})</span>
+                </span>
+                <span className="text-[10px] font-mono-tabular text-[var(--cad-text-muted)]">
+                  Step {historyIndex + 1}/{history.length}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                {history
+                  .slice()
+                  .reverse()
+                  .map((entry, revIdx) => {
+                    const actualIdx = history.length - 1 - revIdx;
+                    const isCurrent = actualIdx === historyIndex;
+                    const isFuture = actualIdx > historyIndex;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => onJumpHistory(actualIdx)}
+                        className={`w-full text-left px-2.5 py-1.5 rounded border text-xs flex items-center justify-between gap-2 transition-colors ${
+                          isCurrent
+                            ? 'bg-[var(--cad-accent)]/16 border-[var(--cad-accent)] text-[var(--cad-text)] font-semibold'
+                            : isFuture
+                              ? 'bg-[var(--cad-surface)] border-[var(--cad-border)] text-[var(--cad-text-dim)] opacity-60 hover:opacity-100'
+                              : 'bg-[var(--cad-surface)] border-[var(--cad-border)] text-[var(--cad-text-muted)] hover:text-[var(--cad-text)] hover:border-[var(--cad-border-strong)]'
+                        }`}
+                      >
+                        <span className="truncate">
+                          #{actualIdx + 1} · {entry.label}
+                        </span>
+                        <span className="text-[10px] font-mono-tabular shrink-0">
+                          {new Date(entry.timestamp).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
           {tab === 'outliner' && (
             <div className="space-y-4">
               {/* CAD Layer Manager */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-[#D4D4D4] flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-[var(--cad-text)] flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-[#E87D24]" />
                     <span>CAD Layers ({layers.length})</span>
                   </span>
@@ -220,14 +360,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   {layers.map((layer) => (
                     <div
                       key={layer.id}
-                      className="flex items-center justify-between px-2 py-1 rounded bg-[#1C1C1C] border border-[#333333] text-xs"
+                      className="flex items-center justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)] text-xs"
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <span
                           className="w-2.5 h-2.5 rounded-[2px] shrink-0"
                           style={{ backgroundColor: layer.color }}
                         />
-                        <span className="truncate text-[#E0E0E0] font-mono-tabular text-[11px]">
+                        <span className="truncate text-[var(--cad-text)] font-mono-tabular text-[11px]">
                           {layer.name}
                         </span>
                       </div>
@@ -235,7 +375,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         <button
                           type="button"
                           onClick={() => onToggleLayerProp(layer.id, 'visible')}
-                          className="w-6 h-6 rounded flex items-center justify-center text-[#9A9A9A] hover:text-white"
+                          className="w-6 h-6 rounded flex items-center justify-center text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]"
                         >
                           {layer.visible ? (
                             <Eye className="w-3 h-3" />
@@ -246,7 +386,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         <button
                           type="button"
                           onClick={() => onToggleLayerProp(layer.id, 'locked')}
-                          className="w-6 h-6 rounded flex items-center justify-center text-[#9A9A9A] hover:text-[#E87D24]"
+                          className="w-6 h-6 rounded flex items-center justify-center text-[var(--cad-text-muted)] hover:text-[#E87D24]"
                         >
                           {layer.locked ? (
                             <Lock className="w-3 h-3 text-[#E87D24]" />
@@ -273,11 +413,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     value={newLayerName}
                     onChange={(e) => setNewLayerName(e.target.value)}
                     placeholder="New layer (e.g. A-FURN)"
-                    className="flex-1 min-w-0 bg-[#1B1B1B] border border-[#383838] rounded px-2 py-1 text-[11px] font-mono-tabular text-[#E5E5E5] placeholder:text-[#666666] focus:outline-none focus:border-[#E87D24]"
+                    className="flex-1 min-w-0 bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2 py-1 text-[11px] font-mono-tabular text-[var(--cad-text)] placeholder:text-[#666666] focus:outline-none focus:border-[#E87D24]"
                   />
                   <button
                     type="submit"
-                    className="px-2.5 py-1 rounded bg-[#353535] hover:bg-[#424242] text-[11px] text-[#E5E5E5]"
+                    className="px-2.5 py-1 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] border border-[var(--cad-border)] text-[11px] text-[var(--cad-text)]"
                   >
                     Add
                   </button>
@@ -285,15 +425,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
 
               {/* Scene Outliner */}
-              <div className="space-y-2 pt-3 border-t border-[#383838]">
-                <div className="flex items-center gap-2 bg-[#1B1B1B] border border-[#383838] rounded px-2 py-1">
+              <div className="space-y-2 pt-3 border-t border-[var(--cad-border)]">
+                <div className="flex items-center gap-2 bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2 py-1">
                   <Search className="w-3.5 h-3.5 text-[#777777]" />
                   <input
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder={`Filter ${objects.length} objects...`}
-                    className="w-full bg-transparent text-xs text-[#E5E5E5] placeholder:text-[#666666] focus:outline-none"
+                    className="w-full bg-transparent text-xs text-[var(--cad-text)] placeholder:text-[#666666] focus:outline-none"
                   />
                 </div>
 
@@ -309,17 +449,23 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         <div
                           key={obj.id}
                           onClick={() => onSelectObject(obj.id)}
+                          onContextMenu={(e) => {
+                            if (!onContextMenuObject) return;
+                            e.preventDefault();
+                            onSelectObject(obj.id);
+                            onContextMenuObject(e.clientX, e.clientY, obj.id);
+                          }}
                           className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded cursor-pointer border transition-colors ${
                             isSel
-                              ? 'bg-[#E87D24]/15 border-[#E87D24]/60 text-white'
-                              : 'bg-[#1C1C1C] border-[#333333] text-[#CCCCCC] hover:border-[#4A4A4A]'
+                              ? 'bg-[var(--cad-accent)]/15 border-[var(--cad-accent)]/60 text-[var(--cad-text)]'
+                              : 'bg-[var(--cad-surface)] border-[var(--cad-border)] text-[var(--cad-text-muted)] hover:border-[var(--cad-border-strong)]'
                           }`}
                         >
                           <div className="min-w-0 flex-1">
                             <p className="text-xs font-medium truncate">
                               {obj.name}
                             </p>
-                            <p className="text-[10px] text-[#8E8E8E] truncate font-mono-tabular">
+                            <p className="text-[10px] text-[var(--cad-text-muted)] truncate font-mono-tabular">
                               {obj.layer} · {obj.material.preset}
                             </p>
                           </div>
@@ -334,7 +480,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                                 onSelectObject(obj.id);
                                 onFocusObject(obj.id);
                               }}
-                              className="w-6 h-6 rounded flex items-center justify-center text-[#9A9A9A] hover:text-[#E87D24] hover:bg-[#333333]"
+                              className="w-6 h-6 rounded flex items-center justify-center text-[var(--cad-text-muted)] hover:text-[#E87D24] hover:bg-[var(--cad-surface-alt)]"
                             >
                               <Crosshair className="w-3.5 h-3.5" />
                             </button>
@@ -347,7 +493,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                                   visible: !o.visible,
                                 }))
                               }
-                              className="w-6 h-6 rounded flex items-center justify-center text-[#9A9A9A] hover:text-white hover:bg-[#333333]"
+                              className="w-6 h-6 rounded flex items-center justify-center text-[var(--cad-text-muted)] hover:text-[var(--cad-text)] hover:bg-[var(--cad-surface-alt)]"
                             >
                               {obj.visible ? (
                                 <Eye className="w-3.5 h-3.5" />
@@ -364,7 +510,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                                   locked: !o.locked,
                                 }))
                               }
-                              className="w-6 h-6 rounded flex items-center justify-center text-[#9A9A9A] hover:text-[#E87D24] hover:bg-[#333333]"
+                              className="w-6 h-6 rounded flex items-center justify-center text-[var(--cad-text-muted)] hover:text-[#E87D24] hover:bg-[var(--cad-surface-alt)]"
                             >
                               {obj.locked ? (
                                 <Lock className="w-3.5 h-3.5 text-[#E87D24]" />
@@ -385,7 +531,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           {tab === 'properties' && (
             <div className="space-y-4">
               {workspaceMode === 'sculpt' && (
-                <div className="p-2.5 rounded bg-[#1C1C1C] border border-[#E87D24]/40 space-y-2.5">
+                <div className="p-2.5 rounded bg-[var(--cad-surface)] border border-[#E87D24]/40 space-y-2.5">
                   <span className="text-[11px] font-semibold text-[#E87D24] block">
                     Sculpt Brush Settings
                   </span>
@@ -399,7 +545,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           className={`py-1 rounded text-[11px] capitalize ${
                             sculptBrush === b
                               ? 'bg-[#E87D24] text-[#141414] font-semibold'
-                              : 'bg-[#2B2B2B] text-[#CCCCCC]'
+                              : 'bg-[var(--cad-surface-alt)] text-[var(--cad-text)] border border-[var(--cad-border)]'
                           }`}
                         >
                           {b}
@@ -440,13 +586,13 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                             name: e.target.value,
                           }))
                         }
-                        className="flex-1 min-w-0 bg-[#1B1B1B] border border-[#383838] rounded px-2.5 py-1 text-xs font-medium text-[#E5E5E5] focus:outline-none focus:border-[#E87D24]"
+                        className="flex-1 min-w-0 bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2.5 py-1 text-xs font-medium text-[var(--cad-text)] focus:outline-none focus:border-[#E87D24]"
                       />
                       <button
                         type="button"
                         title="Duplicate"
                         onClick={() => onDuplicateObject(selectedObject.id)}
-                        className="w-7 h-7 rounded bg-[#2E2E2E] hover:bg-[#3A3A3A] flex items-center justify-center text-[#CCCCCC]"
+                        className="w-7 h-7 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] flex items-center justify-center text-[var(--cad-text)]"
                       >
                         <Copy className="w-3.5 h-3.5" />
                       </button>
@@ -454,14 +600,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         type="button"
                         title="Delete"
                         onClick={() => onDeleteObject(selectedObject.id)}
-                        className="w-7 h-7 rounded bg-[#2E2E2E] hover:bg-[#3F2929] flex items-center justify-center text-[#D66D6D]"
+                        className="w-7 h-7 rounded bg-[var(--cad-surface-alt)] hover:bg-[#3F2929] flex items-center justify-center text-[#D66D6D]"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
 
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="text-[#9A9A9A]">Layer</span>
+                      <span className="text-[var(--cad-text-muted)]">Layer</span>
                       <select
                         value={selectedObject.layer}
                         onChange={(e) =>
@@ -470,7 +616,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                             layer: e.target.value,
                           }))
                         }
-                        className="bg-[#1B1B1B] border border-[#383838] rounded px-2 py-1 text-[11px] font-mono-tabular text-[#E5E5E5] focus:outline-none"
+                        className="bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2 py-1 text-[11px] font-mono-tabular text-[var(--cad-text)] focus:outline-none"
                       >
                         {layers.map((l) => (
                           <option key={l.id} value={l.id}>
@@ -484,58 +630,111 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   {/* Parametric Dimensions */}
                   {selectedObject.params &&
                     Object.keys(selectedObject.params).length > 0 && (
-                      <div className="space-y-2 pt-2.5 border-t border-[#383838]">
-                        <span className="text-[11px] font-semibold text-[#CCCCCC] block">
+                      <div className="space-y-2 pt-2.5 border-t border-[var(--cad-border)]">
+                        <span className="text-[11px] font-semibold text-[var(--cad-text)] block">
                           Parametric Dimensions
                         </span>
                         <div className="grid grid-cols-2 gap-1.5">
                           {Object.entries(selectedObject.params).map(
-                            ([k, val]) => (
-                              <label
-                                key={k}
-                                className="flex items-center justify-between bg-[#1B1B1B] border border-[#383838] rounded px-2 py-1 text-[11px]"
-                              >
-                                <span className="text-[#9A9A9A] capitalize mr-1">
-                                  {k}
-                                </span>
-                                <input
-                                  type="number"
-                                  step={
-                                    k === 'steps' || k === 'teeth' ? 1 : 0.1
-                                  }
-                                  min={
-                                    k === 'steps' || k === 'teeth' ? 3 : 0.05
-                                  }
-                                  value={Number(val.toFixed(2))}
-                                  onChange={(e) => {
-                                    const num = parseFloat(e.target.value);
-                                    if (Number.isNaN(num)) return;
-                                    onUpdateObject(selectedObject.id, (o) => ({
-                                      ...o,
-                                      params: {
-                                        ...(o.params || {}),
-                                        [k]: Math.max(
-                                          k === 'steps' || k === 'teeth'
-                                            ? 3
-                                            : 0.05,
-                                          num,
-                                        ),
-                                      },
-                                    }));
-                                  }}
-                                  className="w-14 text-right bg-transparent font-mono-tabular text-[#E5E5E5] focus:outline-none"
-                                />
-                              </label>
-                            ),
+                            ([k, val]) => {
+                              const isInt = k === 'steps' || k === 'teeth';
+                              const minVal =
+                                k === 'steps'
+                                  ? selectedObject.kind === 'scaffolding'
+                                    ? 1
+                                    : 3
+                                  : k === 'teeth'
+                                    ? 6
+                                    : 0.05;
+                              return (
+                                <label
+                                  key={k}
+                                  className="flex items-center justify-between bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2 py-1 text-[11px]"
+                                >
+                                  <span className="text-[var(--cad-text-muted)] capitalize mr-1">
+                                    {k}
+                                  </span>
+                                  <CadNumberInput
+                                    step={isInt ? 1 : 0.1}
+                                    min={minVal}
+                                    value={Number(val.toFixed(2))}
+                                    onCommit={(num) =>
+                                      onUpdateObject(selectedObject.id, (o) => ({
+                                        ...o,
+                                        params: {
+                                          ...(o.params || {}),
+                                          [k]: Math.max(minVal, num),
+                                        },
+                                      }))
+                                    }
+                                    className="w-14 text-right bg-transparent font-mono-tabular text-[var(--cad-text)] focus:outline-none"
+                                  />
+                                </label>
+                              );
+                            },
                           )}
                         </div>
                       </div>
                     )}
 
+                  {/* Selected Object Engineering Quantities */}
+                  {selectedQuantities && (
+                    <div className="space-y-1.5 pt-2.5 border-t border-[var(--cad-border)]">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-[var(--cad-text)]">
+                          Engineering Quantities
+                        </span>
+                        <span className="text-[10px] font-mono-tabular text-[var(--cad-accent)]">
+                          {selectedQuantities.discipline}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 text-[10px] font-mono-tabular">
+                        <div className="flex justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                          <span className="text-[var(--cad-text-muted)]">Vol</span>
+                          <span>{selectedQuantities.volumeM3.toFixed(2)} m³</span>
+                        </div>
+                        <div className="flex justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                          <span className="text-[var(--cad-text-muted)]">Area</span>
+                          <span>{selectedQuantities.footprintM2.toFixed(2)} m²</span>
+                        </div>
+                        {selectedQuantities.concreteM3 > 0 && (
+                          <div className="flex justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                            <span className="text-[var(--cad-text-muted)]">Conc</span>
+                            <span>{selectedQuantities.concreteM3.toFixed(2)} m³</span>
+                          </div>
+                        )}
+                        {selectedQuantities.steelKg > 0 && (
+                          <div className="flex justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                            <span className="text-[var(--cad-text-muted)]">Steel</span>
+                            <span>{Math.round(selectedQuantities.steelKg)} kg</span>
+                          </div>
+                        )}
+                        {selectedQuantities.glazingM2 > 0 && (
+                          <div className="flex justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                            <span className="text-[var(--cad-text-muted)]">Glass</span>
+                            <span>{selectedQuantities.glazingM2.toFixed(1)} m²</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                          <span className="text-[var(--cad-text-muted)]">Est</span>
+                          <span>${Math.round(selectedQuantities.estimatedCostUsd).toLocaleString()}</span>
+                        </div>
+                      </div>
+                      <div className="text-[10px] text-[var(--cad-text-dim)] font-mono-tabular flex justify-between px-0.5">
+                        <span>Story: {selectedQuantities.levelName}</span>
+                        <span>
+                          {selectedQuantities.widthM.toFixed(2)}×
+                          {selectedQuantities.heightM.toFixed(2)}×
+                          {selectedQuantities.depthM.toFixed(2)}m
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Transform Coordinates */}
-                  <div className="space-y-2.5 pt-2.5 border-t border-[#383838]">
+                  <div className="space-y-2.5 pt-2.5 border-t border-[var(--cad-border)]">
                     <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-[#CCCCCC]">
+                      <span className="text-[11px] font-semibold text-[var(--cad-text)]">
                         Transform ({unitLabel} / deg)
                       </span>
                       <button
@@ -618,8 +817,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   </div>
 
                   {/* Surface Material */}
-                  <div className="space-y-2.5 pt-2.5 border-t border-[#383838]">
-                    <span className="text-[11px] font-semibold text-[#CCCCCC] block">
+                  <div className="space-y-2.5 pt-2.5 border-t border-[var(--cad-border)]">
+                    <span className="text-[11px] font-semibold text-[var(--cad-text)] block">
                       Surface Material
                     </span>
                     <div className="grid grid-cols-4 gap-1">
@@ -647,8 +846,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                             }
                             className={`flex flex-col items-center gap-1 p-1.5 rounded border text-[10px] transition-colors ${
                               active
-                                ? 'border-[#E87D24] bg-[#E87D24]/15 text-white'
-                                : 'border-[#333333] bg-[#1C1C1C] text-[#9A9A9A] hover:border-[#4A4A4A]'
+                                ? 'border-[#E87D24] bg-[#E87D24]/15 text-[var(--cad-text)]'
+                                : 'border-[var(--cad-border)] bg-[var(--cad-surface)] text-[var(--cad-text-muted)] hover:border-[var(--cad-border-strong)]'
                             }`}
                           >
                             <span
@@ -664,8 +863,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     </div>
 
                     <div className="grid grid-cols-2 gap-1.5 pt-0.5">
-                      <label className="flex items-center justify-between bg-[#1B1B1B] border border-[#383838] rounded px-2 py-1 text-[11px]">
-                        <span className="text-[#9A9A9A]">Tint</span>
+                      <label className="flex items-center justify-between bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2 py-1 text-[11px]">
+                        <span className="text-[var(--cad-text-muted)]">Tint</span>
                         <input
                           type="color"
                           value={selectedObject.material.color}
@@ -681,8 +880,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           className="w-6 h-5 bg-transparent border-0 cursor-pointer"
                         />
                       </label>
-                      <label className="flex items-center justify-between bg-[#1B1B1B] border border-[#383838] rounded px-2 py-1 text-[11px]">
-                        <span className="text-[#9A9A9A]">Flat</span>
+                      <label className="flex items-center justify-between bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2 py-1 text-[11px]">
+                        <span className="text-[var(--cad-text-muted)]">Flat</span>
                         <input
                           type="checkbox"
                           checked={selectedObject.modifiers.flatShading}
@@ -723,8 +922,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   </div>
 
                   {/* Modifiers & Mesh Ops */}
-                  <div className="space-y-2 pt-2.5 border-t border-[#383838]">
-                    <span className="text-[11px] font-semibold text-[#CCCCCC] block">
+                  <div className="space-y-2 pt-2.5 border-t border-[var(--cad-border)]">
+                    <span className="text-[11px] font-semibold text-[var(--cad-text)] block">
                       Modifiers &amp; Mesh Ops
                     </span>
                     <div className="grid grid-cols-2 gap-1.5">
@@ -742,7 +941,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         className={`py-1.5 px-2 rounded text-xs border transition-colors ${
                           selectedObject.modifiers.mirrorX
                             ? 'bg-[#E87D24]/18 border-[#E87D24] text-[#E87D24]'
-                            : 'bg-[#1B1B1B] border-[#383838] text-[#CCCCCC]'
+                            : 'bg-[var(--cad-surface)] border-[var(--cad-border)] text-[var(--cad-text)]'
                         }`}
                       >
                         Mirror X
@@ -761,15 +960,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         className={`py-1.5 px-2 rounded text-xs border transition-colors ${
                           selectedObject.modifiers.mirrorZ
                             ? 'bg-[#E87D24]/18 border-[#E87D24] text-[#E87D24]'
-                            : 'bg-[#1B1B1B] border-[#383838] text-[#CCCCCC]'
+                            : 'bg-[var(--cad-surface)] border-[var(--cad-border)] text-[var(--cad-text)]'
                         }`}
                       >
                         Mirror Z
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between bg-[#1B1B1B] border border-[#383838] rounded px-2.5 py-1">
-                      <span className="text-xs text-[#CCCCCC]">
+                    <div className="flex items-center justify-between bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2.5 py-1">
+                      <span className="text-xs text-[var(--cad-text)]">
                         Linear Array
                       </span>
                       <div className="flex items-center gap-1.5">
@@ -787,11 +986,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                               },
                             }))
                           }
-                          className="w-6 h-6 rounded bg-[#2E2E2E] hover:bg-[#3A3A3A] flex items-center justify-center text-[#E5E5E5]"
+                          className="w-6 h-6 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] flex items-center justify-center text-[var(--cad-text)]"
                         >
                           <Minus className="w-3 h-3" />
                         </button>
-                        <span className="w-5 text-center text-xs font-mono-tabular text-white">
+                        <span className="w-5 text-center text-xs font-mono-tabular text-[var(--cad-text)]">
                           {selectedObject.modifiers.arrayCount}
                         </span>
                         <button
@@ -808,7 +1007,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                               },
                             }))
                           }
-                          className="w-6 h-6 rounded bg-[#2E2E2E] hover:bg-[#3A3A3A] flex items-center justify-center text-[#E5E5E5]"
+                          className="w-6 h-6 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] flex items-center justify-center text-[var(--cad-text)]"
                         >
                           <Plus className="w-3 h-3" />
                         </button>
@@ -819,7 +1018,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       <button
                         type="button"
                         onClick={() => onSubdivideObject(selectedObject.id)}
-                        className="py-1.5 px-2 rounded bg-[#2E2E2E] hover:bg-[#383838] text-xs font-medium text-[#E5E5E5] flex items-center justify-center gap-1.5 border border-[#3E3E3E]"
+                        className="py-1.5 px-2 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] text-xs font-medium text-[var(--cad-text)] flex items-center justify-center gap-1.5 border border-[var(--cad-border-strong)]"
                       >
                         <Grid2x2Plus className="w-3.5 h-3.5 text-[#E87D24]" />
                         <span>Subdivide</span>
@@ -827,9 +1026,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       <button
                         type="button"
                         onClick={() => onSmoothObject(selectedObject.id)}
-                        className="py-1.5 px-2 rounded bg-[#2E2E2E] hover:bg-[#383838] text-xs font-medium text-[#E5E5E5] flex items-center justify-center gap-1.5 border border-[#3E3E3E]"
+                        className="py-1.5 px-2 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] text-xs font-medium text-[var(--cad-text)] flex items-center justify-center gap-1.5 border border-[var(--cad-border-strong)]"
                       >
-                        <Wind className="w-3.5 h-3.5 text-[#CCCCCC]" />
+                        <Wind className="w-3.5 h-3.5 text-[var(--cad-text)]" />
                         <span>Smooth</span>
                       </button>
                     </div>
@@ -837,10 +1036,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 </>
               ) : (
                 <div className="py-10 text-center space-y-1.5">
-                  <p className="text-xs font-medium text-[#D4D4D4]">
+                  <p className="text-xs font-medium text-[var(--cad-text)]">
                     No Object Selected
                   </p>
-                  <p className="text-[11px] text-[#7A7A7A]">
+                  <p className="text-[11px] text-[var(--cad-text-dim)]">
                     Select a mesh in the viewport or Outliner to inspect
                     geometry and surface properties.
                   </p>
@@ -854,7 +1053,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               {/* Sun & Lighting Rig Controls */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-[#D4D4D4] flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-[var(--cad-text)] flex items-center gap-1.5">
                     <Sun className="w-3.5 h-3.5 text-[#E87D24]" />
                     <span>Sun &amp; Lighting Rig</span>
                   </span>
@@ -866,7 +1065,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium ${
                       sunConfig.playing
                         ? 'bg-[#E87D24] text-[#141414] font-semibold'
-                        : 'bg-[#333333] text-[#E5E5E5] hover:bg-[#3E3E3E]'
+                        : 'bg-[var(--cad-surface-alt)] text-[var(--cad-text)] hover:bg-[var(--cad-hover)]'
                     }`}
                   >
                     {sunConfig.playing ? (
@@ -948,14 +1147,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       key={mood.label}
                       type="button"
                       onClick={() => onUpdateSunConfig(mood.patch)}
-                      className="py-1 px-1 rounded bg-[#1C1C1C] hover:bg-[#333333] border border-[#343434] text-[10px] text-[#CCCCCC]"
+                      className="py-1 px-1 rounded bg-[var(--cad-surface)] hover:bg-[var(--cad-surface-alt)] border border-[var(--cad-border)] text-[10px] text-[var(--cad-text)]"
                     >
                       {mood.label}
                     </button>
                   ))}
                 </div>
 
-                <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#9A9A9A] bg-[#1C1C1C] border border-[#333333] rounded px-2.5 py-1.5">
+                <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[var(--cad-text-muted)] bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2.5 py-1.5">
                   <span>{formatSolarTime(sunConfig.timeOfDay)}</span>
                   <span>Alt {solarComputed.altitudeDeg.toFixed(1)}°</span>
                   <span>Az {solarComputed.azimuthDeg.toFixed(0)}°</span>
@@ -1015,7 +1214,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                 />
 
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-[#9A9A9A]">Time-Lapse Speed</span>
+                  <span className="text-[var(--cad-text-muted)]">Time-Lapse Speed</span>
                   <div className="flex items-center gap-1">
                     {[0.6, 1.2, 2.5].map((spd) => (
                       <button
@@ -1025,7 +1224,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         className={`px-2 py-0.5 rounded font-mono-tabular ${
                           sunConfig.speed === spd
                             ? 'bg-[#E87D24] text-[#141414] font-semibold'
-                            : 'bg-[#1C1C1C] text-[#AAAAAA] border border-[#333333]'
+                            : 'bg-[var(--cad-surface)] text-[var(--cad-text-muted)] border border-[var(--cad-border)]'
                         }`}
                       >
                         {spd === 0.6 ? '0.5x' : spd === 1.2 ? '1x' : '2x'}
@@ -1062,7 +1261,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   onChange={(v) => onUpdateSunConfig({ shadowSoftness: v })}
                 />
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>3D Sun Orb &amp; Solar Arc</span>
                   <input
                     type="checkbox"
@@ -1074,7 +1273,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   />
                 </label>
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>Atmospheric Sky Dome</span>
                   <input
                     type="checkbox"
@@ -1086,7 +1285,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   />
                 </label>
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>Cast Sun Shadows</span>
                   <input
                     type="checkbox"
@@ -1100,9 +1299,9 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
 
               {/* Procedural Terrain & Water Simulation */}
-              <div className="space-y-2.5 pt-3 border-t border-[#383838]">
+              <div className="space-y-2.5 pt-3 border-t border-[var(--cad-border)]">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-[#D4D4D4] flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-[var(--cad-text)] flex items-center gap-1.5">
                     <Mountain className="w-3.5 h-3.5 text-[#E87D24]" />
                     <span>Terrain &amp; Water Simulation</span>
                   </span>
@@ -1151,7 +1350,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       onChange={(v) => onUpdateTerrainConfig({ terraces: v })}
                     />
 
-                    <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                    <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                       <span>Topographic Contour Lines</span>
                       <input
                         type="checkbox"
@@ -1165,7 +1364,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       />
                     </label>
 
-                    <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                    <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                       <span>Live Water Basin</span>
                       <input
                         type="checkbox"
@@ -1200,7 +1399,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                             seed: Math.floor(Math.random() * 900) + 10,
                           })
                         }
-                        className="py-1.5 px-2 rounded bg-[#2E2E2E] hover:bg-[#383838] border border-[#3E3E3E] text-[11px] text-[#E5E5E5] flex items-center justify-center gap-1"
+                        className="py-1.5 px-2 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] border border-[var(--cad-border-strong)] text-[11px] text-[var(--cad-text)] flex items-center justify-center gap-1"
                       >
                         <RefreshCw className="w-3 h-3 text-[#E87D24]" />
                         <span>New Seed</span>
@@ -1208,7 +1407,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       <button
                         type="button"
                         onClick={onDropObjectsToTerrain}
-                        className="py-1.5 px-2 rounded bg-[#2E2E2E] hover:bg-[#383838] border border-[#3E3E3E] text-[11px] text-[#E5E5E5] flex items-center justify-center gap-1"
+                        className="py-1.5 px-2 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] border border-[var(--cad-border-strong)] text-[11px] text-[var(--cad-text)] flex items-center justify-center gap-1"
                       >
                         <ArrowDownToLine className="w-3 h-3 text-[#E87D24]" />
                         <span>Drop to Ground</span>
@@ -1219,12 +1418,12 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
 
               {/* Architectural Section Cut Plane */}
-              <div className="space-y-2 pt-3 border-t border-[#383838]">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#D4D4D4]">
+              <div className="space-y-2 pt-3 border-t border-[var(--cad-border)]">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--cad-text)]">
                   <Scissors className="w-3.5 h-3.5 text-[#E87D24]" />
                   <span>Live Section Cut Plane</span>
                 </div>
-                <div className="grid grid-cols-4 gap-px bg-[#1A1A1A] p-0.5 rounded border border-[#343434]">
+                <div className="grid grid-cols-4 gap-px bg-[var(--cad-surface)] p-0.5 rounded border border-[var(--cad-border)]">
                   {(
                     [
                       ['none', 'Off'],
@@ -1242,7 +1441,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       className={`py-1 rounded-[2px] text-[11px] ${
                         cadSettings.sectionAxis === axis
                           ? 'bg-[#E87D24] text-[#141414] font-semibold'
-                          : 'text-[#9A9A9A] hover:text-white'
+                          : 'text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]'
                       }`}
                     >
                       {label}
@@ -1262,8 +1461,8 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
               </div>
 
               {/* AutoCAD Precision Command Console */}
-              <div className="space-y-2 pt-3 border-t border-[#383838]">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#D4D4D4]">
+              <div className="space-y-2 pt-3 border-t border-[var(--cad-border)]">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--cad-text)]">
                   <Terminal className="w-3.5 h-3.5 text-[#E87D24]" />
                   <span>CAD Command Line</span>
                 </div>
@@ -1273,7 +1472,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     value={cmdInput}
                     onChange={(e) => setCmdInput(e.target.value)}
                     placeholder="arch 3.5 3 0.4 | time 17.5"
-                    className="flex-1 min-w-0 bg-[#1B1B1B] border border-[#383838] rounded px-2.5 py-1 text-xs font-mono-tabular text-[#E5E5E5] placeholder:text-[#666666] focus:outline-none focus:border-[#E87D24]"
+                    className="flex-1 min-w-0 bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2.5 py-1 text-xs font-mono-tabular text-[var(--cad-text)] placeholder:text-[#666666] focus:outline-none focus:border-[#E87D24]"
                   />
                   <button
                     type="submit"
@@ -1287,18 +1486,18 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                     {cmdFeedback}
                   </p>
                 )}
-                <p className="text-[10px] text-[#7A7A7A] leading-relaxed">
+                <p className="text-[10px] text-[var(--cad-text-dim)] leading-relaxed">
                   Commands: box, wall, arch, truss, spiral, gear, move, rot,
                   terrain on/off, time 18
                 </p>
               </div>
 
               {/* Drafting Units & Snapping */}
-              <div className="space-y-2 pt-3 border-t border-[#383838]">
-                <span className="text-[11px] font-semibold text-[#D4D4D4] block">
+              <div className="space-y-2 pt-3 border-t border-[var(--cad-border)]">
+                <span className="text-[11px] font-semibold text-[var(--cad-text)] block">
                   Units &amp; Drafting Snaps
                 </span>
-                <div className="grid grid-cols-3 gap-px bg-[#1A1A1A] p-0.5 rounded border border-[#343434]">
+                <div className="grid grid-cols-3 gap-px bg-[var(--cad-surface)] p-0.5 rounded border border-[var(--cad-border)]">
                   {(['m', 'cm', 'mm'] as UnitSystem[]).map((u) => (
                     <button
                       key={u}
@@ -1307,7 +1506,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       className={`py-1 rounded-[2px] text-xs font-mono-tabular ${
                         cadSettings.units === u
                           ? 'bg-[#E87D24] text-[#141414] font-semibold'
-                          : 'text-[#9A9A9A] hover:text-white'
+                          : 'text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]'
                       }`}
                     >
                       {u}
@@ -1315,7 +1514,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   ))}
                 </div>
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>Grid Snap</span>
                   <input
                     type="checkbox"
@@ -1327,7 +1526,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   />
                 </label>
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>Object Snap (OSNAP Corners)</span>
                   <input
                     type="checkbox"
@@ -1353,7 +1552,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       className={`py-1 rounded text-[11px] font-mono-tabular border ${
                         cadSettings.gridSnap === val
                           ? 'border-[#E87D24] bg-[#E87D24]/15 text-[#E87D24]'
-                          : 'border-[#333333] bg-[#1B1B1B] text-[#9A9A9A]'
+                          : 'border-[var(--cad-border)] bg-[var(--cad-surface)] text-[var(--cad-text-muted)]'
                       }`}
                     >
                       {val}m
@@ -1361,7 +1560,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   ))}
                 </div>
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>Show Drafting Grid</span>
                   <input
                     type="checkbox"
@@ -1373,7 +1572,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   />
                 </label>
 
-                <label className="flex items-center justify-between text-xs text-[#CCCCCC] py-0.5">
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
                   <span>Show XYZ Axes</span>
                   <input
                     type="checkbox"
@@ -1385,14 +1584,261 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                   />
                 </label>
 
+                <label className="flex items-center justify-between text-xs text-[var(--cad-text)] py-0.5">
+                  <span>Show 2D Plan Underlay (Y=0)</span>
+                  <input
+                    type="checkbox"
+                    checked={cadSettings.show2dUnderlay}
+                    onChange={(e) =>
+                      onUpdateCadSettings({ show2dUnderlay: e.target.checked })
+                    }
+                    className="accent-[#E87D24]"
+                  />
+                </label>
+
                 {measurementCount > 0 && (
                   <button
                     type="button"
                     onClick={onClearMeasurements}
-                    className="w-full py-1.5 rounded bg-[#362727] hover:bg-[#443030] border border-[#5A3939] text-xs text-[#E5A3A3]"
+                    className="w-full py-1.5 rounded bg-[#D66D6D]/15 hover:bg-[#D66D6D]/25 border border-[#D66D6D]/50 text-xs text-[#D66D6D]"
                   >
                     Clear {measurementCount} Dimension(s)
                   </button>
+                )}
+              </div>
+
+              {/* Hardware Performance Profile */}
+              <div className="space-y-2 pt-3 border-t border-[var(--cad-border)]">
+                <span className="text-[11px] font-semibold block">
+                  Hardware Performance Profile
+                </span>
+                <div className="grid grid-cols-3 gap-px bg-[var(--cad-surface)] p-0.5 rounded border border-[var(--cad-border)]">
+                  {(
+                    [
+                      ['auto', 'Auto'],
+                      ['balanced', 'Balanced'],
+                      ['low', 'Low-End'],
+                    ] as Array<[PerformanceMode, string]>
+                  ).map(([pm, label]) => (
+                    <button
+                      key={pm}
+                      type="button"
+                      onClick={() =>
+                        onUpdateCadSettings({ performanceMode: pm })
+                      }
+                      className={`py-1 rounded-[2px] text-[11px] ${
+                        (cadSettings.performanceMode ?? 'auto') === pm
+                          ? 'bg-[var(--cad-accent)] text-[var(--cad-accent-ink)] font-semibold'
+                          : 'text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] text-[var(--cad-text-dim)] leading-relaxed">
+                  Low-End forces 1.0x pixel ratio and disables dynamic sun
+                  shadows for smooth FPS on Chromebooks, phones, and older GPUs.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {tab === 'bim' && projectBOQ && (
+            <div className="space-y-4">
+              {/* Project Quantity Takeoff & Cost Summary */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold flex items-center gap-1.5">
+                    <BarChart3 className="w-3.5 h-3.5 text-[#E87D24]" />
+                    <span>Construction Takeoff &amp; BOQ</span>
+                  </span>
+                  {onExportBOQ && (
+                    <button
+                      type="button"
+                      onClick={onExportBOQ}
+                      className="flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] border border-[var(--cad-border-strong)] text-[10px] font-medium text-[var(--cad-accent)]"
+                    >
+                      <FileSpreadsheet className="w-3 h-3" />
+                      <span>Export CSV</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 font-mono-tabular">
+                  <div className="p-2 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                    <div className="text-[9px] uppercase text-[var(--cad-text-dim)]">
+                      Gross Cost Est.
+                    </div>
+                    <div className="text-xs font-semibold text-[var(--cad-accent)]">
+                      $
+                      {Math.round(
+                        projectBOQ.totalEstimatedCostUsd,
+                      ).toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                    <div className="text-[9px] uppercase text-[var(--cad-text-dim)]">
+                      Concrete Vol.
+                    </div>
+                    <div className="text-xs font-semibold">
+                      {projectBOQ.totalConcreteM3.toFixed(1)} m³
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                    <div className="text-[9px] uppercase text-[var(--cad-text-dim)]">
+                      Steel &amp; Rebar
+                    </div>
+                    <div className="text-xs font-semibold">
+                      {Math.round(projectBOQ.totalSteelKg).toLocaleString()} kg
+                    </div>
+                  </div>
+                  <div className="p-2 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)]">
+                    <div className="text-[9px] uppercase text-[var(--cad-text-dim)]">
+                      Glazing / Walls
+                    </div>
+                    <div className="text-xs font-semibold">
+                      {projectBOQ.totalGlazingM2.toFixed(0)} /{' '}
+                      {projectBOQ.totalWallAreaM2.toFixed(0)} m²
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Discipline Breakdown */}
+              <div className="space-y-1.5 pt-2.5 border-t border-[var(--cad-border)]">
+                <span className="text-[11px] font-semibold block">
+                  Discipline Breakdown ({projectBOQ.totalObjects} items)
+                </span>
+                <div className="space-y-1.5">
+                  {Object.entries(projectBOQ.byDiscipline)
+                    .filter(([, d]) => d.count > 0)
+                    .sort((a, b) => b[1].costUsd - a[1].costUsd)
+                    .map(([disc, d]) => {
+                      const pct =
+                        projectBOQ.totalEstimatedCostUsd > 0
+                          ? (d.costUsd / projectBOQ.totalEstimatedCostUsd) * 100
+                          : 0;
+                      return (
+                        <div key={disc} className="space-y-0.5 text-[10px]">
+                          <div className="flex justify-between font-mono-tabular">
+                            <span className="text-[var(--cad-text)]">
+                              {disc} ({d.count})
+                            </span>
+                            <span className="text-[var(--cad-text-muted)]">
+                              ${Math.round(d.costUsd).toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="h-1 w-full bg-[var(--cad-surface)] rounded-[1px] overflow-hidden">
+                            <div
+                              className="h-full bg-[#E87D24]"
+                              style={{ width: `${Math.min(100, Math.max(4, pct))}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+
+              {/* Building Story Levels */}
+              <div className="space-y-1.5 pt-2.5 border-t border-[var(--cad-border)]">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+                  <Building2 className="w-3.5 h-3.5 text-[#E87D24]" />
+                  <span>Building Level Elevations</span>
+                </div>
+                <div className="space-y-1">
+                  {DEFAULT_BUILDING_LEVELS.map((lvl) => {
+                    const count = projectBOQ.rows.filter(
+                      (r) => r.levelName === lvl.name,
+                    ).length;
+                    return (
+                      <div
+                        key={lvl.id}
+                        className="flex items-center justify-between px-2 py-1 rounded bg-[var(--cad-surface)] border border-[var(--cad-border)] text-[10px] font-mono-tabular"
+                      >
+                        <span className="truncate">{lvl.name}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[var(--cad-text-dim)]">
+                            {count} el
+                          </span>
+                          {selectedObject && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateObject(
+                                  selectedObject.id,
+                                  (o) => ({
+                                    ...o,
+                                    position: {
+                                      ...o.position,
+                                      y: lvl.elevation,
+                                    },
+                                  }),
+                                )
+                              }
+                              title={`Move "${selectedObject.name}" to ${lvl.name}`}
+                              className="px-1.5 py-0.5 rounded-[2px] bg-[var(--cad-surface-alt)] hover:bg-[var(--cad-hover)] text-[#E87D24]"
+                            >
+                              Set Y
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 3D Clash & Clearance Detection */}
+              <div className="space-y-2 pt-2.5 border-t border-[var(--cad-border)]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-[#E87D24]" />
+                    <span>3D Clash Detection ({projectClashes.length})</span>
+                  </span>
+                </div>
+                {projectClashes.length === 0 ? (
+                  <p className="text-[11px] text-[var(--cad-text-dim)] bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-2.5 py-2">
+                    Zero structural, MEP, or equipment clashes detected.
+                  </p>
+                ) : (
+                  <div className="space-y-1 max-h-56 overflow-y-auto">
+                    {projectClashes.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectObject(c.objectAId);
+                          onFocusObject(c.objectAId);
+                        }}
+                        className={`w-full text-left px-2 py-1.5 rounded border text-[10px] transition-colors ${
+                          c.severity === 'critical'
+                            ? 'bg-[#D66D6D]/10 border-[#D66D6D]/50 hover:border-[#D66D6D]'
+                            : 'bg-[var(--cad-surface)] border-[var(--cad-border)] hover:border-[#E87D24]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between font-semibold">
+                          <span className="truncate pr-2">
+                            {c.objectAName} ↔ {c.objectBName}
+                          </span>
+                          <span
+                            className={`uppercase font-mono-tabular shrink-0 ${
+                              c.severity === 'critical'
+                                ? 'text-[#D66D6D]'
+                                : 'text-[#E87D24]'
+                            }`}
+                          >
+                            {c.severity}
+                          </span>
+                        </div>
+                        <div className="font-mono-tabular text-[var(--cad-text-dim)] mt-0.5">
+                          Pen: {(c.maxPenetrationM * 100).toFixed(0)}cm · Vol:{' '}
+                          {c.overlapVolumeM3.toFixed(3)}m³
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             </div>
@@ -1419,37 +1865,89 @@ function TransformRow({
   const axes: Array<{ key: 'x' | 'y' | 'z'; color: string; idx: number }> = [
     { key: 'x', color: 'text-[#D66D6D]', idx: 0 },
     { key: 'y', color: 'text-[#84B368]', idx: 1 },
-    { key: 'z', color: 'text-[#BDBDBD]', idx: 2 },
+    { key: 'z', color: 'text-[var(--cad-text-muted)]', idx: 2 },
   ];
   return (
     <div className="space-y-1">
-      <span className="text-[11px] text-[#9A9A9A] block">{label}</span>
+      <span className="text-[11px] text-[var(--cad-text-muted)] block">{label}</span>
       <div className="grid grid-cols-3 gap-1">
         {axes.map((a) => (
           <div
             key={a.key}
-            className="flex items-center bg-[#1B1B1B] border border-[#383838] rounded px-1.5 py-1"
+            className="flex items-center bg-[var(--cad-surface)] border border-[var(--cad-border)] rounded px-1.5 py-1"
           >
             <span
               className={`text-[10px] font-mono-tabular font-semibold mr-1 ${a.color}`}
             >
               {a.key.toUpperCase()}
             </span>
-            <input
-              type="number"
+            <CadNumberInput
               step={step}
               min={min}
               value={values[a.idx]}
-              onChange={(e) => {
-                const parsed = parseFloat(e.target.value);
-                if (!Number.isNaN(parsed)) onChange(a.key, parsed);
-              }}
-              className="w-full min-w-0 bg-transparent text-[11px] font-mono-tabular text-[#E5E5E5] focus:outline-none"
+              onCommit={(parsed) => onChange(a.key, parsed)}
+              className="w-full min-w-0 bg-transparent text-[11px] font-mono-tabular text-[var(--cad-text)] focus:outline-none"
             />
           </div>
         ))}
       </div>
     </div>
+  );
+}
+
+function CadNumberInput({
+  value,
+  step,
+  min,
+  onCommit,
+  className,
+}: {
+  value: number;
+  step: number;
+  min?: number;
+  onCommit: (v: number) => void;
+  className?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(String(value));
+
+  const commitDraft = (raw: string) => {
+    const parsed = parseFloat(raw);
+    if (!Number.isNaN(parsed) && Number.isFinite(parsed)) {
+      const clamped = min !== undefined ? Math.max(min, parsed) : parsed;
+      onCommit(clamped);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      step={step}
+      min={min}
+      value={focused ? draft : value}
+      onFocus={() => {
+        setFocused(true);
+        setDraft(String(value));
+      }}
+      onChange={(e) => {
+        setDraft(e.target.value);
+      }}
+      onBlur={() => {
+        setFocused(false);
+        commitDraft(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          commitDraft(draft);
+          (e.currentTarget as HTMLInputElement).blur();
+        } else if (e.key === 'Escape') {
+          setDraft(String(value));
+          setFocused(false);
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+      className={className}
+    />
   );
 }
 
@@ -1473,8 +1971,8 @@ function SliderField({
   return (
     <label className="block space-y-1">
       <div className="flex items-center justify-between text-[11px]">
-        <span className="text-[#9A9A9A]">{label}</span>
-        <span className="font-mono-tabular text-[#E0E0E0]">
+        <span className="text-[var(--cad-text-muted)]">{label}</span>
+        <span className="font-mono-tabular text-[var(--cad-text)]">
           {displayValue ?? value.toFixed(step >= 1 ? 0 : 2)}
         </span>
       </div>
@@ -1485,7 +1983,7 @@ function SliderField({
         step={step}
         value={value}
         onChange={(e) => onChange(parseFloat(e.target.value))}
-        className="w-full accent-[#E87D24] h-1.5 bg-[#1A1A1A] rounded cursor-pointer"
+        className="w-full accent-[#E87D24] h-1.5 bg-[var(--cad-surface)] rounded cursor-pointer"
       />
     </label>
   );

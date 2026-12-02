@@ -1,4 +1,16 @@
-export type WorkspaceMode = 'object' | 'edit' | 'sculpt' | 'draft' | 'measure';
+import {
+  Cad2DBlock,
+  Cad2DEntity,
+  DrawingSheetConfig,
+} from './cad2d';
+
+export type WorkspaceMode =
+  | 'object'
+  | 'edit'
+  | 'sculpt'
+  | 'draft'
+  | 'measure'
+  | 'cad2d';
 
 export type TransformTool = 'select' | 'translate' | 'rotate' | 'scale';
 
@@ -18,7 +30,28 @@ export type DraftTool =
 
 export type ShadingMode = 'pbr' | 'solid' | 'wireframe' | 'technical';
 
-export type CameraPreset = 'persp' | 'top' | 'front' | 'right' | 'iso';
+export type CameraPreset =
+  | 'persp'
+  | 'top'
+  | 'bottom'
+  | 'front'
+  | 'back'
+  | 'left'
+  | 'right'
+  | 'iso';
+
+export type ViewportLayoutMode = 'single' | 'dual' | 'quad';
+
+export type ThemeMode = 'dark' | 'light';
+
+export type PerformanceMode = 'auto' | 'balanced' | 'low';
+
+export type WorkspaceLayoutPreset =
+  | 'modeling'
+  | 'drafting'
+  | 'bim'
+  | 'rendering'
+  | 'minimal';
 
 export type UnitSystem = 'm' | 'cm' | 'mm';
 
@@ -63,8 +96,24 @@ export type ObjectKind =
   | 'floor_lamp'
   | 'rug'
   | 'indoor_plant'
+  | 'total_station'
+  | 'laser_level'
+  | 'tower_crane'
+  | 'scaffolding'
+  | 'rebar_footing'
+  | 'steel_ibeam'
+  | 'mep_duct'
+  | 'railing'
+  | 'studio_light'
   | 'extruded_cad'
   | 'custom_mesh';
+
+export interface BuildingLevel {
+  id: string;
+  name: string;
+  elevation: number; // meters
+  height: number; // floor-to-floor meters
+}
 
 export interface Vec3Tuple {
   x: number;
@@ -173,8 +222,11 @@ export interface CadSettings {
   angleSnapDeg: number;
   orthographic: boolean;
   quadView: boolean;
+  viewportLayout: ViewportLayoutMode;
+  performanceMode: PerformanceMode;
   showGrid: boolean;
   showAxes: boolean;
+  show2dUnderlay: boolean;
   transformSpace: TransformSpace;
   sectionAxis: SectionAxis;
   sectionOffset: number;
@@ -187,3 +239,56 @@ export type ScenePresetId =
   | 'pavilion'
   | 'gears'
   | 'blank';
+
+export interface HistoryEntry {
+  id: string;
+  label: string;
+  timestamp: number;
+  objects: SceneObjectData[];
+  entities2d?: Cad2DEntity[];
+  blocks2d?: Cad2DBlock[];
+}
+
+export interface ProjectVersionSnapshot {
+  id: string;
+  label: string;
+  createdAt: number;
+  objects: SceneObjectData[];
+  entities2d?: Cad2DEntity[];
+  blocks2d?: Cad2DBlock[];
+  layers: CadLayer[];
+  terrainConfig: TerrainConfig;
+  sunConfig: SunSimulationConfig;
+  sheetConfig?: DrawingSheetConfig;
+}
+
+export interface ProjectFolder {
+  id: string;
+  name: string;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  folderId: string;
+  createdAt: number;
+  updatedAt: number;
+  objects: SceneObjectData[];
+  entities2d: Cad2DEntity[];
+  blocks2d: Cad2DBlock[];
+  sheetConfig: DrawingSheetConfig;
+  layers: CadLayer[];
+  terrainConfig: TerrainConfig;
+  sunConfig: SunSimulationConfig;
+  cadSettings: CadSettings;
+  snapshots: ProjectVersionSnapshot[];
+}
+
+export interface ShortcutBinding {
+  id: string;
+  label: string;
+  category: 'Transform' | 'View' | 'Edit' | 'Project';
+  keyCombo: string;
+  defaultCombo: string;
+}
+

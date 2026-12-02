@@ -25,6 +25,8 @@ export const DEFAULT_CAD_LAYERS: CadLayer[] = [
   { id: 'A-ROOF', name: 'A-ROOF', color: '#B8936A', visible: true, locked: false },
   { id: 'A-INT', name: 'A-INT', color: '#D4B896', visible: true, locked: false },
   { id: 'A-LITE', name: 'A-LITE', color: '#F0C060', visible: true, locked: false },
+  { id: 'A-SITE', name: 'A-SITE', color: '#E09F3E', visible: true, locked: false },
+  { id: 'A-MEP', name: 'A-MEP', color: '#8F9EA8', visible: true, locked: false },
   { id: 'M-MECH', name: 'M-MECH', color: '#8CA08A', visible: true, locked: false },
 ];
 
@@ -1230,6 +1232,564 @@ export function buildSingleUnitGroup(
       }
       break;
     }
+    case 'total_station': {
+      const h = p.height ?? 1.65;
+      const tripodH = Math.max(0.9, h - 0.34);
+      const legMat = makeMat('aluminum', '#D89B2B', -0.05, 0.72);
+      const darkMetal = makeMat('steel', '#26282A', -0.1, 0.85);
+      const bodyMat = makeMat(undefined, data.material.color || '#E07A22');
+      const lensMat = makeMat('glass', '#A8C4BC', -0.05, 0.2);
+
+      // 3 telescoping tripod legs + feet spikes
+      const spreadR = 0.44;
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI * 2;
+        const bx = Math.cos(a) * spreadR;
+        const bz = Math.sin(a) * spreadR;
+        const tx = Math.cos(a) * 0.09;
+        const tz = Math.sin(a) * 0.09;
+        const start = new THREE.Vector3(bx, 0.04, bz);
+        const end = new THREE.Vector3(tx, tripodH, tz);
+        const dir = new THREE.Vector3().subVectors(end, start);
+        const len = dir.length();
+        const mid = new THREE.Vector3().addVectors(start, end).multiplyScalar(0.5);
+        const q = new THREE.Quaternion().setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0),
+          dir.clone().normalize(),
+        );
+        const eul = new THREE.Euler().setFromQuaternion(q);
+
+        addPart(
+          new THREE.CylinderGeometry(0.02, 0.015, len, 8),
+          legMat,
+          [mid.x, mid.y, mid.z],
+          [eul.x, eul.y, eul.z],
+        );
+        addPart(
+          new THREE.ConeGeometry(0.022, 0.08, 8),
+          darkMetal,
+          [bx, 0.04, bz],
+          [Math.PI, 0, 0],
+        );
+      }
+
+      // Tripod head plate & leveling tribrach
+      addPart(new THREE.CylinderGeometry(0.13, 0.14, 0.04, 14), darkMetal, [
+        0,
+        tripodH,
+        0,
+      ]);
+      addPart(new THREE.CylinderGeometry(0.09, 0.1, 0.06, 12), darkMetal, [
+        0,
+        tripodH + 0.05,
+        0,
+      ]);
+      // U-shaped Alidade Yoke
+      addPart(new THREE.BoxGeometry(0.18, 0.04, 0.12), bodyMat, [
+        0,
+        tripodH + 0.1,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(0.04, 0.17, 0.11), bodyMat, [
+        -0.075,
+        tripodH + 0.19,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(0.04, 0.17, 0.11), bodyMat, [
+        0.075,
+        tripodH + 0.19,
+        0,
+      ]);
+      // Top carry handle
+      addPart(new THREE.BoxGeometry(0.19, 0.025, 0.04), darkMetal, [
+        0,
+        tripodH + 0.29,
+        0,
+      ]);
+      // EDM Optical Telescope Barrel
+      addPart(
+        new THREE.CylinderGeometry(0.046, 0.042, 0.2, 14),
+        darkMetal,
+        [0, tripodH + 0.2, 0],
+        [Math.PI / 2, 0, 0],
+      );
+      addPart(
+        new THREE.CylinderGeometry(0.04, 0.04, 0.02, 14),
+        lensMat,
+        [0, tripodH + 0.2, 0.105],
+        [Math.PI / 2, 0, 0],
+      );
+      // Side LCD Keypad face
+      addPart(new THREE.BoxGeometry(0.015, 0.09, 0.08), darkMetal, [
+        0.1,
+        tripodH + 0.17,
+        0,
+      ]);
+      break;
+    }
+    case 'laser_level': {
+      const h = p.height ?? 1.55;
+      const tripodH = Math.max(0.75, h - 0.26);
+      const legMat = makeMat('aluminum', '#A8AEB2', -0.1, 0.78);
+      const bodyMat = makeMat(undefined, data.material.color || '#E87D24');
+      const darkMat = makeMat('steel', '#1E2022', 0, 0.8);
+      const beamMat = new THREE.MeshBasicMaterial({
+        color: 0xff6a1a,
+        transparent: true,
+        opacity: 0.75,
+        clippingPlanes,
+      });
+
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI * 2 + 0.35;
+        const bx = Math.cos(a) * 0.38;
+        const bz = Math.sin(a) * 0.38;
+        const start = new THREE.Vector3(bx, 0, bz);
+        const end = new THREE.Vector3(Math.cos(a) * 0.07, tripodH, Math.sin(a) * 0.07);
+        const dir = new THREE.Vector3().subVectors(end, start);
+        const mid = new THREE.Vector3().addVectors(start, end).multiplyScalar(0.5);
+        const q = new THREE.Quaternion().setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0),
+          dir.clone().normalize(),
+        );
+        const eul = new THREE.Euler().setFromQuaternion(q);
+        addPart(
+          new THREE.CylinderGeometry(0.016, 0.012, dir.length(), 8),
+          legMat,
+          [mid.x, mid.y, mid.z],
+          [eul.x, eul.y, eul.z],
+        );
+      }
+      // Rotary laser chassis & protective cage
+      addPart(new THREE.CylinderGeometry(0.095, 0.105, 0.04, 14), darkMat, [
+        0,
+        tripodH,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(0.14, 0.16, 0.14), bodyMat, [
+        0,
+        tripodH + 0.1,
+        0,
+      ]);
+      addPart(new THREE.CylinderGeometry(0.045, 0.045, 0.08, 12), darkMat, [
+        0,
+        tripodH + 0.21,
+        0,
+      ]);
+      // Glowing rotary laser plane guides (X & Z crosshairs, 6m radius)
+      addPart(
+        new THREE.CylinderGeometry(0.006, 0.006, 12.0, 6),
+        beamMat,
+        [0, tripodH + 0.21, 0],
+        [0, 0, Math.PI / 2],
+        { noShadow: true, noMerge: true },
+      );
+      addPart(
+        new THREE.CylinderGeometry(0.006, 0.006, 12.0, 6),
+        beamMat,
+        [0, tripodH + 0.21, 0],
+        [Math.PI / 2, 0, 0],
+        { noShadow: true, noMerge: true },
+      );
+      break;
+    }
+    case 'tower_crane': {
+      const jibLen = Math.max(8, p.width ?? 16.0);
+      const mastH = Math.max(8, p.height ?? 18.0);
+      const craneMat = makeMat(undefined, data.material.color || '#D99B26');
+      const steelDark = makeMat('steel', '#32363A', -0.05, 0.85);
+      const concreteMat = makeMat('concrete', '#787A7C', 0.08);
+      const glassMat = makeMat('glass', '#A8C2BE', -0.05, 0.2);
+
+      // Ballast concrete foundation pad
+      addPart(new THREE.BoxGeometry(3.2, 0.65, 3.2), concreteMat, [0, 0.325, 0]);
+
+      // 4 Vertical mast corner chords + cross-ties
+      const mHalf = 0.52;
+      const corners: Array<[number, number]> = [
+        [-mHalf, -mHalf],
+        [mHalf, -mHalf],
+        [mHalf, mHalf],
+        [-mHalf, mHalf],
+      ];
+      for (const [cx, cz] of corners) {
+        addPart(new THREE.BoxGeometry(0.11, mastH, 0.11), craneMat, [
+          cx,
+          mastH * 0.5,
+          cz,
+        ]);
+      }
+      const bays = Math.max(5, Math.round(mastH / 2.2));
+      for (let i = 1; i <= bays; i++) {
+        const y = (i / bays) * (mastH - 0.6);
+        addPart(new THREE.BoxGeometry(1.1, 0.07, 1.1), craneMat, [0, y, 0]);
+      }
+
+      // Slewing turntable & Operator Cab
+      addPart(new THREE.CylinderGeometry(0.75, 0.75, 0.35, 16), steelDark, [
+        0,
+        mastH + 0.18,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(1.15, 1.45, 1.1), craneMat, [
+        0.85,
+        mastH + 0.9,
+        0.75,
+      ]);
+      addPart(new THREE.BoxGeometry(0.85, 0.95, 0.08), glassMat, [
+        1.25,
+        mastH + 1.0,
+        0.75,
+      ]);
+
+      // Cathead apex + tie-back cables
+      addPart(
+        new THREE.ConeGeometry(0.65, 2.6, 4),
+        craneMat,
+        [0, mastH + 1.65, 0],
+        [0, Math.PI / 4, 0],
+      );
+
+      // Counter-jib + Concrete counterweight blocks
+      const counterLen = jibLen * 0.34;
+      addPart(new THREE.BoxGeometry(counterLen, 0.45, 0.95), craneMat, [
+        -counterLen * 0.5,
+        mastH + 0.55,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(1.5, 1.25, 1.35), concreteMat, [
+        -counterLen + 0.85,
+        mastH + 0.85,
+        0,
+      ]);
+
+      // Main cantilevered boom jib
+      const boomLen = jibLen * 0.66;
+      addPart(new THREE.BoxGeometry(boomLen, 0.62, 0.9), craneMat, [
+        boomLen * 0.5,
+        mastH + 0.65,
+        0,
+      ]);
+      // Jib tie rods
+      const apexTop = new THREE.Vector3(0, mastH + 2.85, 0);
+      for (const tx of [boomLen * 0.72, -counterLen * 0.78]) {
+        const end = new THREE.Vector3(tx, mastH + 0.85, 0);
+        const dir = new THREE.Vector3().subVectors(end, apexTop);
+        const mid = new THREE.Vector3().addVectors(apexTop, end).multiplyScalar(0.5);
+        const q = new THREE.Quaternion().setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0),
+          dir.clone().normalize(),
+        );
+        const eul = new THREE.Euler().setFromQuaternion(q);
+        addPart(
+          new THREE.CylinderGeometry(0.025, 0.025, dir.length(), 6),
+          steelDark,
+          [mid.x, mid.y, mid.z],
+          [eul.x, eul.y, eul.z],
+        );
+      }
+
+      // Trolley carriage, hoist cable & crane hook block
+      const trolleyX = boomLen * 0.65;
+      const hookDrop = mastH * 0.42;
+      addPart(new THREE.BoxGeometry(0.7, 0.25, 1.05), steelDark, [
+        trolleyX,
+        mastH + 0.25,
+        0,
+      ]);
+      addPart(
+        new THREE.CylinderGeometry(0.025, 0.025, hookDrop, 6),
+        steelDark,
+        [trolleyX, mastH + 0.25 - hookDrop * 0.5, 0],
+      );
+      addPart(new THREE.BoxGeometry(0.45, 0.5, 0.32), craneMat, [
+        trolleyX,
+        mastH + 0.25 - hookDrop,
+        0,
+      ]);
+      break;
+    }
+    case 'scaffolding': {
+      const w = Math.max(1.4, p.width ?? 3.0);
+      const h = Math.max(1.8, p.height ?? 4.2);
+      const d = Math.max(0.8, p.depth ?? 1.4);
+      const tiers = Math.max(1, Math.min(6, Math.round(p.steps ?? 2)));
+      const steelMat = makeMat(undefined, data.material.color || '#8D9399');
+      const deckMat = makeMat('oak', '#B89768', 0.15);
+      const railMat = makeMat('steel', '#E87D24', 0, 0.5);
+
+      const hw = w * 0.5;
+      const hd = d * 0.5;
+      // 4 vertical standards + base plates
+      for (const sx of [-hw, hw]) {
+        for (const sz of [-hd, hd]) {
+          addPart(new THREE.CylinderGeometry(0.032, 0.032, h, 8), steelMat, [
+            sx,
+            h * 0.5,
+            sz,
+          ]);
+          addPart(new THREE.BoxGeometry(0.18, 0.03, 0.18), steelMat, [
+            sx,
+            0.015,
+            sz,
+          ]);
+        }
+      }
+
+      const tierH = (h - 0.3) / tiers;
+      for (let t = 1; t <= tiers; t++) {
+        const y = t * tierH;
+        // Ledgers & transoms
+        addPart(new THREE.BoxGeometry(w, 0.045, 0.045), steelMat, [0, y, -hd]);
+        addPart(new THREE.BoxGeometry(w, 0.045, 0.045), steelMat, [0, y, hd]);
+        addPart(new THREE.BoxGeometry(0.045, 0.045, d), steelMat, [-hw, y, 0]);
+        addPart(new THREE.BoxGeometry(0.045, 0.045, d), steelMat, [hw, y, 0]);
+
+        // Timber/steel work deck planks + toeboard + safety guardrail
+        addPart(new THREE.BoxGeometry(w - 0.08, 0.055, d - 0.12), deckMat, [
+          0,
+          y + 0.04,
+          0,
+        ]);
+        addPart(new THREE.BoxGeometry(w, 0.04, 0.04), railMat, [
+          0,
+          y + 0.95,
+          hd,
+        ]);
+        addPart(new THREE.BoxGeometry(w, 0.15, 0.03), railMat, [
+          0,
+          y + 0.12,
+          hd,
+        ]);
+
+        // Diagonal cross-brace on back face
+        const diagLen = Math.hypot(w, tierH);
+        const diagAng = Math.atan2(tierH, w);
+        addPart(
+          new THREE.BoxGeometry(diagLen, 0.035, 0.035),
+          steelMat,
+          [0, y - tierH * 0.5, -hd],
+          [0, 0, diagAng],
+        );
+      }
+      break;
+    }
+    case 'rebar_footing': {
+      const w = Math.max(0.8, p.width ?? 2.2);
+      const h = Math.max(0.35, p.height ?? 0.65);
+      const d = Math.max(0.8, p.depth ?? 2.2);
+      const concreteMat = makeMat(undefined, data.material.color || '#8D8F91');
+      const rebarMat = makeMat('steel', '#5C4338', 0.1, 0.85);
+
+      // Stepped reinforced concrete pad footing
+      addPart(new THREE.BoxGeometry(w, h * 0.65, d), concreteMat, [
+        0,
+        h * 0.325,
+        0,
+      ]);
+      addPart(
+        new THREE.BoxGeometry(w * 0.48, h * 0.55, d * 0.48),
+        concreteMat,
+        [0, h * 0.65 + h * 0.275, 0],
+      );
+
+      // Exposed top steel rebar grid mat
+      const matY = h * 0.66;
+      const bars = 5;
+      for (let i = 0; i < bars; i++) {
+        const t = -0.38 + (i / (bars - 1)) * 0.76;
+        addPart(
+          new THREE.CylinderGeometry(0.016, 0.016, w * 0.92, 6),
+          rebarMat,
+          [0, matY, t * d],
+          [0, 0, Math.PI / 2],
+        );
+        addPart(
+          new THREE.CylinderGeometry(0.016, 0.016, d * 0.92, 6),
+          rebarMat,
+          [t * w, matY + 0.032, 0],
+          [Math.PI / 2, 0, 0],
+        );
+      }
+
+      // Vertical column starter dowels + horizontal stirrups
+      const dowelH = h + 0.85;
+      const cOffX = w * 0.15;
+      const cOffZ = d * 0.15;
+      for (const sx of [-cOffX, cOffX]) {
+        for (const sz of [-cOffZ, cOffZ]) {
+          addPart(
+            new THREE.CylinderGeometry(0.018, 0.018, dowelH, 6),
+            rebarMat,
+            [sx, dowelH * 0.5 + 0.12, sz],
+          );
+        }
+      }
+      for (let s = 0; s < 3; s++) {
+        const sy = h + 0.25 + s * 0.26;
+        addPart(new THREE.BoxGeometry(cOffX * 2 + 0.05, 0.02, 0.02), rebarMat, [
+          0,
+          sy,
+          cOffZ,
+        ]);
+        addPart(new THREE.BoxGeometry(cOffX * 2 + 0.05, 0.02, 0.02), rebarMat, [
+          0,
+          sy,
+          -cOffZ,
+        ]);
+      }
+      break;
+    }
+    case 'steel_ibeam': {
+      const span = Math.max(0.8, p.width ?? 5.0);
+      const secH = Math.max(0.18, p.height ?? 0.38);
+      const flangeW = Math.max(0.12, p.depth ?? 0.24);
+      const tf = Math.max(0.022, secH * 0.09);
+      const tw = Math.max(0.018, flangeW * 0.08);
+      const steelMat = makeMat(undefined, data.material.color || '#636B73');
+      const plateMat = makeMat('steel', '#3D4247', -0.05, 0.9);
+
+      // Bottom & top flanges + central web
+      addPart(new THREE.BoxGeometry(span, tf, flangeW), steelMat, [
+        0,
+        tf * 0.5,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(span, tf, flangeW), steelMat, [
+        0,
+        secH - tf * 0.5,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(span, secH - tf * 2, tw), steelMat, [
+        0,
+        secH * 0.5,
+        0,
+      ]);
+      // End connection plates with bolt heads
+      for (const sx of [-span * 0.5 + 0.015, span * 0.5 - 0.015]) {
+        addPart(
+          new THREE.BoxGeometry(0.03, secH + 0.04, flangeW + 0.04),
+          plateMat,
+          [sx, secH * 0.5, 0],
+        );
+      }
+      break;
+    }
+    case 'mep_duct': {
+      const len = Math.max(1.0, p.width ?? 4.8);
+      const ductH = Math.max(0.2, p.height ?? 0.42);
+      const ductD = Math.max(0.2, p.depth ?? 0.55);
+      const galvMat = makeMat(undefined, data.material.color || '#A6B0B7');
+      const collarMat = makeMat('steel', '#69727A', 0, 0.85);
+
+      addPart(new THREE.BoxGeometry(len, ductH, ductD), galvMat, [
+        0,
+        ductH * 0.5,
+        0,
+      ]);
+      // Flanged sheet-metal joint collars + ceiling hanger rods
+      const joints = Math.max(2, Math.round(len / 1.5));
+      for (let i = 0; i <= joints; i++) {
+        const jx = -len * 0.5 + (i / joints) * len;
+        addPart(
+          new THREE.BoxGeometry(0.05, ductH + 0.07, ductD + 0.07),
+          collarMat,
+          [jx, ductH * 0.5, 0],
+        );
+        if (i > 0 && i < joints) {
+          for (const sz of [-ductD * 0.48, ductD * 0.48]) {
+            addPart(
+              new THREE.CylinderGeometry(0.01, 0.01, 0.85, 6),
+              collarMat,
+              [jx, ductH + 0.42, sz],
+            );
+          }
+        }
+      }
+      break;
+    }
+    case 'railing': {
+      const w = Math.max(0.8, p.width ?? 3.6);
+      const h = Math.max(0.75, p.height ?? 1.05);
+      const d = Math.max(0.05, p.depth ?? 0.08);
+      const metalMat = makeMat(undefined, data.material.color || '#7B8288');
+      const glassMat = makeMat('glass', '#B8CEC9', -0.05, 0.15);
+
+      // Top handrail & base shoe
+      addPart(new THREE.BoxGeometry(w, 0.045, d * 0.9), metalMat, [
+        0,
+        h - 0.025,
+        0,
+      ]);
+      addPart(new THREE.BoxGeometry(w, 0.05, d), metalMat, [0, 0.025, 0]);
+      // Structural stanchion posts
+      const posts = Math.max(2, Math.round(w / 1.2) + 1);
+      for (let i = 0; i < posts; i++) {
+        const px = -w * 0.5 + (i / (posts - 1)) * w;
+        addPart(new THREE.BoxGeometry(0.045, h - 0.04, d * 0.8), metalMat, [
+          px,
+          (h - 0.04) * 0.5,
+          0,
+        ]);
+      }
+      // Tempered glass balustrade infill
+      addPart(new THREE.BoxGeometry(w - 0.08, h - 0.14, 0.02), glassMat, [
+        0,
+        h * 0.5,
+        0,
+      ]);
+      break;
+    }
+    case 'studio_light': {
+      const h = p.height ?? 1.85;
+      const darkMat = makeMat(undefined, data.material.color || '#2C3034');
+      const brassMat = makeMat('aluminum', '#C7A96D', -0.1, 0.85);
+      const emitterMat = new THREE.MeshStandardMaterial({
+        color: 0xfff5dc,
+        emissive: new THREE.Color(0xffd28a),
+        emissiveIntensity: 1.8,
+        roughness: 0.2,
+        clippingPlanes,
+      });
+
+      // Heavy tripod base + telescoping pole
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI * 2;
+        addPart(
+          new THREE.BoxGeometry(0.04, 0.04, 0.42),
+          darkMat,
+          [Math.cos(a) * 0.18, 0.03, Math.sin(a) * 0.18],
+          [0, -a + Math.PI / 2, 0],
+        );
+      }
+      addPart(new THREE.CylinderGeometry(0.026, 0.032, h - 0.25, 10), darkMat, [
+        0,
+        (h - 0.25) * 0.5,
+        0,
+      ]);
+      // Lamp yoke & barn-door housing
+      addPart(new THREE.BoxGeometry(0.42, 0.04, 0.06), brassMat, [
+        0,
+        h - 0.25,
+        0,
+      ]);
+      addPart(
+        new THREE.BoxGeometry(0.38, 0.26, 0.2),
+        darkMat,
+        [0, h - 0.08, 0],
+        [0.32, 0, 0],
+      );
+      const led = addPart(
+        new THREE.BoxGeometry(0.32, 0.2, 0.02),
+        emitterMat,
+        [0, h - 0.11, 0.1],
+        [0.32, 0, 0],
+        { noShadow: true, noMerge: true },
+      );
+      led.userData.practicalLightAnchor = true;
+      led.userData.practicalRange = 18;
+      break;
+    }
     case 'extruded_cad': {
       const pts = data.cadPoints || [
         { x: -1, z: -1 },
@@ -1505,6 +2065,15 @@ export function createObjectTemplate(
     floor_lamp: 'Floor Lamp',
     rug: 'Woven Area Rug',
     indoor_plant: 'Indoor Planter Tree',
+    total_station: 'Survey Total Station',
+    laser_level: 'Rotary Laser Level',
+    tower_crane: 'Construction Tower Crane',
+    scaffolding: 'Steel Scaffolding Bay',
+    rebar_footing: 'Rebar Pad Footing',
+    steel_ibeam: 'Steel Wide-Flange I-Beam',
+    mep_duct: 'HVAC Duct Trunk',
+    railing: 'Safety Glass Balustrade',
+    studio_light: 'Site / Studio Floodlight',
     extruded_cad: 'Extruded Sketch',
     custom_mesh: 'Editable Mesh',
   };
@@ -1536,20 +2105,37 @@ export function createObjectTemplate(
     floor_lamp: { height: 1.75 },
     rug: { width: 4.2, depth: 3.0 },
     indoor_plant: { height: 1.85 },
+    total_station: { height: 1.65 },
+    laser_level: { height: 1.55 },
+    tower_crane: { width: 16.0, height: 18.0 },
+    scaffolding: { width: 3.0, height: 4.2, depth: 1.4, steps: 2 },
+    rebar_footing: { width: 2.2, height: 0.65, depth: 2.2 },
+    steel_ibeam: { width: 5.0, height: 0.38, depth: 0.24 },
+    mep_duct: { width: 4.8, height: 0.42, depth: 0.55 },
+    railing: { width: 3.6, height: 1.05, depth: 0.08 },
+    studio_light: { height: 1.85 },
   };
 
   const layerMap: Partial<Record<ObjectKind, string>> = {
     wall: 'A-WALL',
     door_wall: 'A-WALL',
     archway: 'A-WALL',
+    railing: 'A-WALL',
     window_wall: 'A-GLAZ',
     column: 'A-STRUC',
     truss: 'A-STRUC',
     staircase: 'A-STRUC',
     spiral_stair: 'A-STRUC',
+    rebar_footing: 'A-STRUC',
+    steel_ibeam: 'A-STRUC',
     pavilion_roof: 'A-ROOF',
     gable_roof: 'A-ROOF',
     gear: 'M-MECH',
+    mep_duct: 'A-MEP',
+    total_station: 'A-SITE',
+    laser_level: 'A-SITE',
+    tower_crane: 'A-SITE',
+    scaffolding: 'A-SITE',
     sofa: 'A-INT',
     dining_table: 'A-INT',
     kitchen_island: 'A-INT',
@@ -1559,6 +2145,7 @@ export function createObjectTemplate(
     indoor_plant: 'A-INT',
     pendant_light: 'A-LITE',
     floor_lamp: 'A-LITE',
+    studio_light: 'A-LITE',
   };
 
   const presetMap: Partial<Record<ObjectKind, MaterialConfig['preset']>> = {
@@ -1582,10 +2169,19 @@ export function createObjectTemplate(
     indoor_plant: 'concrete',
     pendant_light: 'aluminum',
     floor_lamp: 'fabric',
+    total_station: 'aluminum',
+    laser_level: 'aluminum',
+    tower_crane: 'steel',
+    scaffolding: 'steel',
+    rebar_footing: 'concrete',
+    steel_ibeam: 'steel',
+    mep_duct: 'aluminum',
+    railing: 'aluminum',
+    studio_light: 'steel',
     extruded_cad: 'concrete',
   };
 
-  return {
+  const defaultObj: SceneObjectData = {
     id: nextId(kind),
     name: names[kind],
     kind,
@@ -1599,6 +2195,15 @@ export function createObjectTemplate(
     material: createDefaultMaterial(presetMap[kind] || 'clay'),
     modifiers: createDefaultModifiers(),
   };
+
+  if (kind === 'total_station') {
+    defaultObj.material.color = '#E07A22';
+  } else if (kind === 'laser_level') {
+    defaultObj.material.color = '#E87D24';
+  } else if (kind === 'tower_crane') {
+    defaultObj.material.color = '#D99B26';
+  }
+  return defaultObj;
 }
 
 export function getPresetScene(presetId: ScenePresetId): SceneObjectData[] {

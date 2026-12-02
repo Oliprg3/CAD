@@ -6,6 +6,36 @@
   :root {
     --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Light Theme (Precision Engineering Daylight) */
+    --cad-bg: #ececeb;
+    --cad-panel: #f6f6f5;
+    --cad-surface: #ffffff;
+    --cad-surface-alt: #e4e4e2;
+    --cad-hover: #dededc;
+    --cad-border: #d0d0cd;
+    --cad-border-strong: #b8b8b4;
+    --cad-text: #181817;
+    --cad-text-muted: #5a5a56;
+    --cad-text-dim: #7b7b76;
+    --cad-accent: #e87d24;
+    --cad-accent-ink: #141414;
+  }
+
+  .dark {
+    /* Dark Theme (Blender Charcoal Studio) */
+    --cad-bg: #1d1d1d;
+    --cad-panel: #242424;
+    --cad-surface: #1b1b1b;
+    --cad-surface-alt: #2c2c2c;
+    --cad-hover: #353535;
+    --cad-border: #383838;
+    --cad-border-strong: #4a4a4a;
+    --cad-text: #e5e5e5;
+    --cad-text-muted: #9e9e9e;
+    --cad-text-dim: #767676;
+    --cad-accent: #e87d24;
+    --cad-accent-ink: #141414;
   }
 
   html,
@@ -17,8 +47,8 @@
     padding: 0;
     overflow: hidden;
     font-family: var(--font-sans);
-    background-color: #1d1d1d;
-    color: #e5e5e5;
+    background-color: var(--cad-bg);
+    color: var(--cad-text);
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
@@ -43,12 +73,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(128, 128, 128, 0.28);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(128, 128, 128, 0.48);
 }
 
 .pb-safe {
@@ -59,4 +89,18 @@
   touch-action: none;
   display: block;
   outline: none;
+}
+
+/* Crisp 3D Navigation Cube Perspective */
+.navcube-stage {
+  perspective: 260px;
+}
+
+.navcube-cube {
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.navcube-face {
+  backface-visibility: hidden;
 }

@@ -7,23 +7,40 @@ import React, {
 } from 'react';
 import * as THREE from 'three';
 import { BottomDock } from './components/BottomDock';
+import { Cad2DCanvas } from './components/Cad2DCanvas';
+import {
+  CommandPaletteItem,
+  CommandPaletteModal,
+} from './components/CommandPaletteModal';
+import { ContextMenu, ContextMenuState } from './components/ContextMenu';
 import {
   formatSolarTime,
   InspectorDrawer,
+  InspectorTab,
 } from './components/InspectorDrawer';
+import { LeftDockPanel, LeftDockTab } from './components/LeftDockPanel';
 import { LeftToolRail } from './components/LeftToolRail';
+import { NavCube, NavCubeHandle } from './components/NavCube';
+import { ProjectManagerModal } from './components/ProjectManagerModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { StatusBar } from './components/StatusBar';
 import { TopBar } from './components/TopBar';
 import {
   DraftHudInfo,
   ViewportCanvas,
   ViewportHandle,
 } from './components/ViewportCanvas';
-import { exportProjectJSON } from './engine/exporters';
+import { computeProjectBOQ } from './engine/constructionEngine';
+import {
+  export2DToDXF,
+  export2DToSVG,
+  exportBOQToCSV,
+  exportProjectJSON,
+} from './engine/exporters';
 import {
   createDefaultMaterial,
   createDefaultModifiers,
   createObjectTemplate,
-  DEFAULT_CAD_LAYERS,
   extractCustomMeshPayload,
   getPresetScene,
   nextId,
@@ -36,6 +53,23 @@ import {
   insetFace,
   smoothCustomMesh,
 } from './engine/meshOps';
+import {
+  clearCrashRecovery,
+  CrashRecoveryPayload,
+  createDefaultSheetConfig,
+  createProjectRecord,
+  createSnapshotForProject,
+  loadWorkspaceStore,
+  readCrashRecovery,
+  saveWorkspaceStore,
+  WorkspaceStoreState,
+  writeCrashRecovery,
+} from './engine/projectStore';
+import {
+  loadShortcuts,
+  matchesShortcut,
+  saveShortcuts,
+} from './engine/shortcuts';
 import { getTerrainHeightAt } from './engine/terrainEngine';
 import {
   CadLayer,
@@ -44,63 +78,114 @@ import {
   CustomMeshPayload,
   DraftTool,
   EditSubMode,
+  HistoryEntry,
   MeasurementLine,
   ObjectKind,
+  PerformanceMode,
   SceneObjectData,
   ScenePresetId,
   SceneStats,
   SculptBrush,
   ShadingMode,
+  ShortcutBinding,
   SunSimulationConfig,
   TerrainConfig,
+  ThemeMode,
   TransformTool,
+  UnitSystem,
   Vec3Tuple,
+  ViewportLayoutMode,
+  WorkspaceLayoutPreset,
   WorkspaceMode,
 } from './types/cad';
+import {
+  Cad2DBlock,
+  Cad2DEntity,
+  DrawingSheetConfig,
+} from './types/cad2d';
 
-const AUTOSAVE_KEY = 'formacad_scene_v4';
-
-function loadInitialScene(): {
-  objects: SceneObjectData[];
-  layers: CadLayer[];
-} {
-  try {
-    const raw = localStorage.getItem(AUTOSAVE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed?.objects) && parsed.objects.length > 0) {
-        return {
-          objects: parsed.objects,
-          layers:
-            Array.isArray(parsed.layers) && parsed.layers.length > 0
-              ? parsed.layers
-              : DEFAULT_CAD_LAYERS,
-        };
-      }
-    }
-  } catch {
-    // Fallback to default scene
-  }
-  return {
-    objects: getPresetScene('complex'),
-    layers: DEFAULT_CAD_LAYERS,
-  };
-}
+const THEME_KEY = 'formacad_theme_v1';
 
 export default function App() {
   const viewportRef = useRef<ViewportHandle>(null);
+  const navCubeRef = useRef<NavCubeHandle>(null);
 
-  const [initialData] = useState(() => loadInitialScene());
-  const [history, setHistory] = useState<SceneObjectData[][]>([
-    initialData.objects,
-  ]);
-  const [historyIndex, setHistoryIndex] = useState(0);
-  const [layers, setLayers] = useState<CadLayer[]>(initialData.layers);
+  const [workspace, setWorkspace] = useState<WorkspaceStoreState>(() =>
+    loadWorkspaceStore(),
+  );
+  const activeProject = useMemo(
+    () =>
+      workspace.projects.find((p) => p.id === workspace.activeProjectId) ||
+      workspace.projects[0],
+    [workspace],
+  );
 
-  const objects = history[historyIndex] || [];
+  const [crashRecoveryBanner, setCrashRecoveryBanner] =
+    useState<CrashRecoveryPayload | null>(() => {
+      const rec = readCrashRecovery();
+      const initialStore = loadWorkspaceStore();
+      const proj =
+        initialStore.projects.find(
+          (p) => p.id === initialStore.activeProjectId,
+        ) || initialStore.projects[0];
+      if (rec && proj && rec.savedAt > proj.updatedAt + 1500) {
+        return rec;
+      }
+      return null;
+    });
+
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      return saved === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  const [historyState, setHistoryState] = useState<{
+    entries: HistoryEntry[];
+    index: number;
+  }>(() => ({
+    entries: [
+      {
+        id: nextId('hist'),
+        label: 'Opened Project',
+        timestamp: Date.now(),
+        objects: activeProject.objects,
+        entities2d: activeProject.entities2d || [],
+        blocks2d: activeProject.blocks2d || [],
+      },
+    ],
+    index: 0,
+  }));
+  const history = historyState.entries;
+  const historyIndex = historyState.index;
+  const [layers, setLayers] = useState<CadLayer[]>(activeProject.layers);
+  const [sheetConfig, setSheetConfig] = useState<DrawingSheetConfig>(
+    () =>
+      activeProject.sheetConfig ||
+      createDefaultSheetConfig(activeProject.name),
+  );
+
+  const currentHistoryEntry = history[historyIndex];
+  const objects = currentHistoryEntry?.objects || [];
+  const entities2d = currentHistoryEntry?.entities2d ?? [];
+  const blocks2d = currentHistoryEntry?.blocks2d ?? [];
 
   const [selectedId, setSelectedId] = useState<string | null>(
-    initialData.objects[0]?.id || null,
+    activeProject.objects[0]?.id || null,
   );
   const [selectedVertexIndex, setSelectedVertexIndex] = useState<number | null>(
     null,
@@ -110,6 +195,8 @@ export default function App() {
   );
 
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('object');
+  const [layoutPreset, setLayoutPreset] =
+    useState<WorkspaceLayoutPreset>('modeling');
   const [transformTool, setTransformTool] = useState<TransformTool>('translate');
   const [editSubMode, setEditSubMode] = useState<EditSubMode>('vertex');
   const [sculptBrush, setSculptBrush] = useState<SculptBrush>('draw');
@@ -120,54 +207,36 @@ export default function App() {
   const [shadingMode, setShadingMode] = useState<ShadingMode>('pbr');
   const [hudHidden, setHudHidden] = useState(false);
 
+  const [leftDockOpen, setLeftDockOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : false,
+  );
+  const [leftDockWidth, setLeftDockWidth] = useState(252);
+  const [leftDockTab, setLeftDockTab] = useState<LeftDockTab>('assets');
+
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
+  const [inspectorWidth, setInspectorWidth] = useState(320);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('properties');
 
-  const [cadSettings, setCadSettings] = useState<CadSettings>({
-    units: 'm',
-    snapEnabled: true,
-    osnapEnabled: true,
-    gridSnap: 0.25,
-    angleSnapDeg: 15,
-    orthographic: false,
-    quadView: false,
-    showGrid: true,
-    showAxes: true,
-    transformSpace: 'world',
-    sectionAxis: 'none',
-    sectionOffset: 4.2,
-  });
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [projectsModalOpen, setProjectsModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [shortcuts, setShortcuts] = useState<ShortcutBinding[]>(() =>
+    loadShortcuts(),
+  );
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
-  const [terrainConfig, setTerrainConfig] = useState<TerrainConfig>({
-    enabled: true,
-    amplitude: 3.4,
-    frequency: 0.05,
-    padRadius: 12.0,
-    terraces: 0,
-    contoursEnabled: true,
-    waterEnabled: false,
-    waterLevel: -0.6,
-    seed: 42,
-  });
-
-  const [sunConfig, setSunConfig] = useState<SunSimulationConfig>({
-    timeOfDay: 10.5,
-    latitude: 38,
-    dayOfYear: 172,
-    northOffsetDeg: 25,
-    skyAtmosphere: true,
-    showSunGizmo: true,
-    playing: false,
-    speed: 1.2,
-    sunIntensity: 1.15,
-    ambientIntensity: 1.0,
-    envIntensity: 1.0,
-    exposure: 1.08,
-    shadowSoftness: 2.5,
-    shadowsEnabled: true,
-    interiorLightIntensity: 1.25,
-  });
+  const [cadSettings, setCadSettings] = useState<CadSettings>(
+    activeProject.cadSettings,
+  );
+  const [terrainConfig, setTerrainConfig] = useState<TerrainConfig>(
+    activeProject.terrainConfig,
+  );
+  const [sunConfig, setSunConfig] = useState<SunSimulationConfig>(
+    activeProject.sunConfig,
+  );
 
   const [measurements, setMeasurements] = useState<MeasurementLine[]>([]);
   const [draftHud, setDraftHud] = useState<DraftHudInfo>({
@@ -178,7 +247,7 @@ export default function App() {
     osnapActive: false,
   });
   const [stats, setStats] = useState<SceneStats>({
-    objects: initialData.objects.length,
+    objects: activeProject.objects.length,
     vertices: 0,
     triangles: 0,
     drawCalls: 0,
@@ -201,37 +270,242 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
+  // Track Fullscreen API state
   useEffect(() => {
-    try {
-      localStorage.setItem(AUTOSAVE_KEY, JSON.stringify({ objects, layers }));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [objects, layers]);
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
-  const commitObjects = useCallback(
-    (nextObjects: SceneObjectData[]) => {
-      setHistory((prev) => {
-        const sliced = prev.slice(0, historyIndex + 1);
-        const appended = [...sliced, nextObjects].slice(-40);
-        setHistoryIndex(appended.length - 1);
-        return appended;
-      });
+  const handleToggleFullscreen = useCallback(async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      setHudHidden((v) => !v);
+      showToast('Toggled Zen Viewport Mode');
+    }
+  }, [showToast]);
+
+  // Debounced Workspace Autosave & Synchronous Unload Persistence
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+
+  const latestSceneRef = useRef({
+    activeProjectId: activeProject.id,
+    projectName: activeProject.name,
+    objects,
+    entities2d,
+    blocks2d,
+    sheetConfig,
+    layers,
+    terrainConfig,
+    sunConfig,
+    cadSettings,
+  });
+  latestSceneRef.current = {
+    activeProjectId: activeProject.id,
+    projectName: activeProject.name,
+    objects,
+    entities2d,
+    blocks2d,
+    sheetConfig,
+    layers,
+    terrainConfig,
+    sunConfig,
+    cadSettings,
+  };
+
+  const flushActiveProjectIntoStore = useCallback(
+    (baseStore: WorkspaceStoreState): WorkspaceStoreState => {
+      const cur = latestSceneRef.current;
+      return {
+        ...baseStore,
+        projects: baseStore.projects.map((p) =>
+          p.id === cur.activeProjectId
+            ? {
+                ...p,
+                updatedAt: Date.now(),
+                objects: cur.objects,
+                entities2d: cur.entities2d,
+                blocks2d: cur.blocks2d,
+                sheetConfig: cur.sheetConfig,
+                layers: cur.layers,
+                terrainConfig: cur.terrainConfig,
+                sunConfig: cur.sunConfig,
+                cadSettings: cur.cadSettings,
+              }
+            : p,
+        ),
+      };
     },
-    [historyIndex],
+    [],
   );
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const cur = latestSceneRef.current;
+      writeCrashRecovery({
+        projectId: cur.activeProjectId,
+        projectName: cur.projectName,
+        savedAt: Date.now(),
+        objects: cur.objects,
+        entities2d: cur.entities2d,
+        blocks2d: cur.blocks2d,
+        sheetConfig: cur.sheetConfig,
+        layers: cur.layers,
+        terrainConfig: cur.terrainConfig,
+        sunConfig: cur.sunConfig,
+        cadSettings: cur.cadSettings,
+      });
+
+      setWorkspace((prev) => {
+        const nextStore = flushActiveProjectIntoStore(prev);
+        saveWorkspaceStore(nextStore);
+        return nextStore;
+      });
+    }, 1100);
+    return () => window.clearTimeout(timer);
+  }, [
+    objects,
+    entities2d,
+    blocks2d,
+    sheetConfig,
+    layers,
+    terrainConfig,
+    sunConfig,
+    cadSettings,
+    flushActiveProjectIntoStore,
+  ]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      const nextStore = flushActiveProjectIntoStore(workspaceRef.current);
+      const saved = saveWorkspaceStore(nextStore);
+      if (saved) {
+        clearCrashRecovery();
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [flushActiveProjectIntoStore]);
+
+  useEffect(() => {
+    if (selectedId && !objects.some((o) => o.id === selectedId)) {
+      setSelectedId(objects[0]?.id || null);
+      setSelectedVertexIndex(null);
+      setSelectedFaceIndex(null);
+    }
+  }, [objects, selectedId]);
+
+  useEffect(() => {
+    if (
+      (workspaceMode === 'edit' || workspaceMode === 'sculpt') &&
+      (!selectedObject || !selectedObject.customMesh)
+    ) {
+      setWorkspaceMode('object');
+      setSelectedVertexIndex(null);
+      setSelectedFaceIndex(null);
+    }
+  }, [workspaceMode, selectedObject]);
+
+  const commitObjects = useCallback(
+    (nextObjects: SceneObjectData[], label = 'Modify Scene') => {
+      setHistoryState((prev) => {
+        const cur = prev.entries[prev.index];
+        const sliced = prev.entries.slice(0, prev.index + 1);
+        const entry: HistoryEntry = {
+          id: nextId('hist'),
+          label,
+          timestamp: Date.now(),
+          objects: nextObjects,
+          entities2d: cur?.entities2d ?? [],
+          blocks2d: cur?.blocks2d ?? [],
+        };
+        const appended = [...sliced, entry].slice(-40);
+        return {
+          entries: appended,
+          index: appended.length - 1,
+        };
+      });
+    },
+    [],
+  );
+
+  const commit2DEntities = useCallback(
+    (nextEntities: Cad2DEntity[], label = '2D CAD Edit') => {
+      setHistoryState((prev) => {
+        const cur = prev.entries[prev.index];
+        const sliced = prev.entries.slice(0, prev.index + 1);
+        const entry: HistoryEntry = {
+          id: nextId('hist'),
+          label,
+          timestamp: Date.now(),
+          objects: cur?.objects ?? [],
+          entities2d: nextEntities,
+          blocks2d: cur?.blocks2d ?? [],
+        };
+        const appended = [...sliced, entry].slice(-40);
+        return {
+          entries: appended,
+          index: appended.length - 1,
+        };
+      });
+    },
+    [],
+  );
+
+  const commit2DBlocks = useCallback((nextBlocks: Cad2DBlock[]) => {
+    setHistoryState((prev) => {
+      const cur = prev.entries[prev.index];
+      const sliced = prev.entries.slice(0, prev.index + 1);
+      const entry: HistoryEntry = {
+        id: nextId('hist'),
+        label: 'Update 2D Block',
+        timestamp: Date.now(),
+        objects: cur?.objects ?? [],
+        entities2d: cur?.entities2d ?? [],
+        blocks2d: nextBlocks,
+      };
+      const appended = [...sliced, entry].slice(-40);
+      return {
+        entries: appended,
+        index: appended.length - 1,
+      };
+    });
+  }, []);
+
   const handleUndo = useCallback(() => {
-    setHistoryIndex((i) => Math.max(0, i - 1));
+    setHistoryState((prev) => ({
+      ...prev,
+      index: Math.max(0, prev.index - 1),
+    }));
     setSelectedVertexIndex(null);
     setSelectedFaceIndex(null);
   }, []);
 
   const handleRedo = useCallback(() => {
-    setHistoryIndex((i) => Math.min(history.length - 1, i + 1));
+    setHistoryState((prev) => ({
+      ...prev,
+      index: Math.min(prev.entries.length - 1, prev.index + 1),
+    }));
     setSelectedVertexIndex(null);
     setSelectedFaceIndex(null);
-  }, [history.length]);
+  }, []);
+
+  const handleJumpHistory = useCallback((idx: number) => {
+    setHistoryState((prev) => ({
+      ...prev,
+      index: Math.max(0, Math.min(prev.entries.length - 1, idx)),
+    }));
+    setSelectedVertexIndex(null);
+    setSelectedFaceIndex(null);
+  }, []);
 
   const handleAdvanceSunTime = useCallback((dtHours: number) => {
     setSunConfig((prev) => {
@@ -255,25 +529,33 @@ export default function App() {
         position: { ...obj.position, y: Number(y.toFixed(3)) },
       };
     });
-    commitObjects(next);
+    commitObjects(next, 'Drop Scene to Terrain');
     showToast('Snapped scene objects onto terrain elevation');
   }, [objects, terrainConfig, commitObjects, showToast]);
 
   const handleChangeMode = useCallback(
-    (nextMode: WorkspaceMode) => {
+    (nextMode: WorkspaceMode, targetObjectId?: string) => {
+      const targetObj = targetObjectId
+        ? objects.find((o) => o.id === targetObjectId) || null
+        : selectedObject;
+
+      if (targetObjectId && targetObj) {
+        setSelectedId(targetObj.id);
+      }
+
       if (nextMode === 'edit' || nextMode === 'sculpt') {
-        if (!selectedObject) {
+        if (!targetObj) {
           showToast(`Select an object first to enter ${nextMode} mode`);
           return;
         }
-        if (!selectedObject.customMesh) {
-          const payload = extractCustomMeshPayload(selectedObject);
+        if (!targetObj.customMesh) {
+          const payload = extractCustomMeshPayload(targetObj);
           const next = objects.map((o) =>
-            o.id === selectedObject.id
+            o.id === targetObj.id
               ? { ...o, kind: 'custom_mesh' as const, customMesh: payload }
               : o,
           );
-          commitObjects(next);
+          commitObjects(next, `Convert ${targetObj.name} to Mesh`);
         }
         if (nextMode === 'edit') {
           setSelectedVertexIndex(editSubMode === 'vertex' ? 0 : null);
@@ -294,32 +576,45 @@ export default function App() {
   );
 
   const handleUpdateObject = useCallback(
-    (id: string, updater: (obj: SceneObjectData) => SceneObjectData) => {
+    (
+      id: string,
+      updater: (obj: SceneObjectData) => SceneObjectData,
+      label = 'Update Object',
+    ) => {
       const next = objects.map((o) => (o.id === id ? updater(o) : o));
-      commitObjects(next);
+      commitObjects(next, label);
     },
     [objects, commitObjects],
   );
 
   const handleCommitTransform = useCallback(
     (id: string, pos: Vec3Tuple, rot: Vec3Tuple, scale: Vec3Tuple) => {
-      handleUpdateObject(id, (o) => ({
-        ...o,
-        position: pos,
-        rotation: rot,
-        scale,
-      }));
+      const target = objects.find((o) => o.id === id);
+      handleUpdateObject(
+        id,
+        (o) => ({
+          ...o,
+          position: pos,
+          rotation: rot,
+          scale,
+        }),
+        `Transform ${target?.name || 'Object'}`,
+      );
     },
-    [handleUpdateObject],
+    [objects, handleUpdateObject],
   );
 
   const handleCommitVertexEdit = useCallback(
     (id: string, customMesh: CustomMeshPayload) => {
-      handleUpdateObject(id, (o) => ({
-        ...o,
-        kind: 'custom_mesh',
-        customMesh,
-      }));
+      handleUpdateObject(
+        id,
+        (o) => ({
+          ...o,
+          kind: 'custom_mesh',
+          customMesh,
+        }),
+        'Edit Mesh Geometry',
+      );
     },
     [handleUpdateObject],
   );
@@ -335,7 +630,7 @@ export default function App() {
         y: yBase,
         z: offset,
       });
-      commitObjects([...objects, item]);
+      commitObjects([...objects, item], `Add ${item.name}`);
       setSelectedId(item.id);
       setWorkspaceMode('object');
       setTransformTool('translate');
@@ -358,7 +653,7 @@ export default function App() {
           z: src.position.z + 1.0,
         },
       };
-      commitObjects([...objects, copy]);
+      commitObjects([...objects, copy], `Duplicate ${src.name}`);
       setSelectedId(copy.id);
       showToast(`Duplicated ${src.name}`);
     },
@@ -367,8 +662,9 @@ export default function App() {
 
   const handleDeleteObject = useCallback(
     (id: string) => {
+      const src = objects.find((o) => o.id === id);
       const next = objects.filter((o) => o.id !== id);
-      commitObjects(next);
+      commitObjects(next, `Delete ${src?.name || 'Object'}`);
       if (selectedId === id) {
         setSelectedId(next[0]?.id || null);
         setSelectedVertexIndex(null);
@@ -383,15 +679,19 @@ export default function App() {
 
   const handleGroundObject = useCallback(
     (id: string) => {
-      handleUpdateObject(id, (o) => ({
-        ...o,
-        position: {
-          ...o.position,
-          y: terrainConfig.enabled
-            ? getTerrainHeightAt(o.position.x, o.position.z, terrainConfig)
-            : 0,
-        },
-      }));
+      handleUpdateObject(
+        id,
+        (o) => ({
+          ...o,
+          position: {
+            ...o.position,
+            y: terrainConfig.enabled
+              ? getTerrainHeightAt(o.position.x, o.position.z, terrainConfig)
+              : 0,
+          },
+        }),
+        'Snap to Ground',
+      );
       showToast(
         terrainConfig.enabled
           ? 'Snapped base to terrain height'
@@ -408,11 +708,15 @@ export default function App() {
       const basePayload =
         target.customMesh || extractCustomMeshPayload(target);
       const subdivided = subdivideCustomMesh(basePayload);
-      handleUpdateObject(id, (o) => ({
-        ...o,
-        kind: 'custom_mesh',
-        customMesh: subdivided,
-      }));
+      handleUpdateObject(
+        id,
+        (o) => ({
+          ...o,
+          kind: 'custom_mesh',
+          customMesh: subdivided,
+        }),
+        `Subdivide ${target.name}`,
+      );
       setSelectedFaceIndex(null);
       showToast('Subdivided mesh (1→4)');
     },
@@ -426,11 +730,15 @@ export default function App() {
       const basePayload =
         target.customMesh || extractCustomMeshPayload(target);
       const smoothed = smoothCustomMesh(basePayload, 0.45);
-      handleUpdateObject(id, (o) => ({
-        ...o,
-        kind: 'custom_mesh',
-        customMesh: smoothed,
-      }));
+      handleUpdateObject(
+        id,
+        (o) => ({
+          ...o,
+          kind: 'custom_mesh',
+          customMesh: smoothed,
+        }),
+        `Smooth ${target.name}`,
+      );
       showToast('Applied Laplacian Smooth');
     },
     [objects, handleUpdateObject, showToast],
@@ -841,6 +1149,45 @@ export default function App() {
       if (cmd === 'plant') {
         return addParamObj('indoor_plant', {}, 'Created indoor planter');
       }
+      if (cmd === 'crane' || cmd === 'towercrane') {
+        return addParamObj('tower_crane', {}, 'Placed Tower Crane');
+      }
+      if (cmd === 'scaffold' || cmd === 'scaffolding') {
+        const tiers = nums[0] >= 1 ? Math.round(nums[0]) : 3;
+        return addParamObj(
+          'scaffolding',
+          { steps: tiers, height: tiers * 2.0 },
+          `Placed ${tiers}-tier scaffolding bay`,
+        );
+      }
+      if (cmd === 'totalstation' || cmd === 'survey') {
+        return addParamObj('total_station', {}, 'Placed Survey Total Station');
+      }
+      if (cmd === 'laser' || cmd === 'laserlevel') {
+        return addParamObj('laser_level', {}, 'Placed Rotary Laser Level');
+      }
+      if (cmd === 'footing' || cmd === 'rebar') {
+        return addParamObj('rebar_footing', {}, 'Placed Rebar Pad Footing');
+      }
+      if (cmd === 'ibeam' || cmd === 'beam') {
+        const w = nums[0] > 0 ? nums[0] : 5.0;
+        return addParamObj(
+          'steel_ibeam',
+          { width: w },
+          `Placed Steel I-Beam ${w}m`,
+        );
+      }
+      if (cmd === 'duct' || cmd === 'mep' || cmd === 'hvac') {
+        const w = nums[0] > 0 ? nums[0] : 4.2;
+        return addParamObj('mep_duct', { width: w }, `Placed MEP Duct ${w}m`);
+      }
+      if (cmd === 'railing' || cmd === 'guardrail') {
+        const w = nums[0] > 0 ? nums[0] : 3.0;
+        return addParamObj('railing', { width: w }, `Placed Guardrail ${w}m`);
+      }
+      if (cmd === 'floodlight' || cmd === 'studiolight') {
+        return addParamObj('studio_light', {}, 'Placed Site Work Floodlight');
+      }
       if (cmd === 'terrain') {
         const on = parts[1] !== 'off';
         setTerrainConfig((p) => ({ ...p, enabled: on }));
@@ -921,34 +1268,716 @@ export default function App() {
     ],
   );
 
-  // Global Keyboard Shortcuts
+  // Project Management, Snapshots, and Workspace Layout Presets
+  const loadProjectIntoEditor = useCallback(
+    (projectId: string, storeOverride?: WorkspaceStoreState) => {
+      const store = storeOverride || flushActiveProjectIntoStore(workspace);
+      const proj = store.projects.find((p) => p.id === projectId);
+      if (!proj) return;
+      const nextStore = { ...store, activeProjectId: proj.id };
+      setWorkspace(nextStore);
+      saveWorkspaceStore(nextStore);
+      setLayers(proj.layers);
+      setSheetConfig(
+        proj.sheetConfig || createDefaultSheetConfig(proj.name),
+      );
+      setTerrainConfig(proj.terrainConfig);
+      setSunConfig(proj.sunConfig);
+      setCadSettings(proj.cadSettings);
+      setHistoryState({
+        entries: [
+          {
+            id: nextId('hist'),
+            label: `Loaded ${proj.name}`,
+            timestamp: Date.now(),
+            objects: proj.objects,
+            entities2d: proj.entities2d || [],
+            blocks2d: proj.blocks2d || [],
+          },
+        ],
+        index: 0,
+      });
+      setSelectedId(proj.objects[0]?.id || null);
+      setSelectedVertexIndex(null);
+      setSelectedFaceIndex(null);
+      setMeasurements([]);
+      setWorkspaceMode('object');
+      viewportRef.current?.cancelDraft();
+      viewportRef.current?.setCameraPreset('persp');
+      showToast(`Opened "${proj.name}"`);
+    },
+    [workspace, flushActiveProjectIntoStore, showToast],
+  );
+
+  const handleCreateProject = useCallback(
+    (name: string, folderId: string, preset: ScenePresetId) => {
+      const flushed = flushActiveProjectIntoStore(workspace);
+      const proj = createProjectRecord(name, folderId, preset);
+      const nextStore: WorkspaceStoreState = {
+        ...flushed,
+        activeProjectId: proj.id,
+        projects: [proj, ...flushed.projects],
+      };
+      loadProjectIntoEditor(proj.id, nextStore);
+      setProjectsModalOpen(false);
+    },
+    [workspace, flushActiveProjectIntoStore, loadProjectIntoEditor],
+  );
+
+  const handleDuplicateProject = useCallback(
+    (projectId: string) => {
+      const flushed = flushActiveProjectIntoStore(workspace);
+      const src = flushed.projects.find((p) => p.id === projectId);
+      if (!src) return;
+      const copy = createProjectRecord(
+        `${src.name} Copy`,
+        src.folderId,
+        'blank',
+        JSON.parse(JSON.stringify(src.objects)),
+        JSON.parse(JSON.stringify(src.layers)),
+      );
+      copy.entities2d = JSON.parse(JSON.stringify(src.entities2d || []));
+      copy.blocks2d = JSON.parse(JSON.stringify(src.blocks2d || []));
+      copy.sheetConfig = { ...src.sheetConfig };
+      copy.terrainConfig = { ...src.terrainConfig };
+      copy.sunConfig = { ...src.sunConfig };
+      copy.cadSettings = { ...src.cadSettings };
+      const nextStore: WorkspaceStoreState = {
+        ...flushed,
+        projects: [copy, ...flushed.projects],
+      };
+      setWorkspace(nextStore);
+      saveWorkspaceStore(nextStore);
+      showToast(`Duplicated "${src.name}"`);
+    },
+    [workspace, flushActiveProjectIntoStore, showToast],
+  );
+
+  const handleRenameProject = useCallback(
+    (projectId: string, name: string) => {
+      const nextStore: WorkspaceStoreState = {
+        ...workspace,
+        projects: workspace.projects.map((p) =>
+          p.id === projectId ? { ...p, name, updatedAt: Date.now() } : p,
+        ),
+      };
+      setWorkspace(nextStore);
+      saveWorkspaceStore(nextStore);
+    },
+    [workspace],
+  );
+
+  const handleDeleteProject = useCallback(
+    (projectId: string) => {
+      if (workspace.projects.length <= 1) return;
+      const remaining = workspace.projects.filter((p) => p.id !== projectId);
+      const nextActive =
+        workspace.activeProjectId === projectId
+          ? remaining[0].id
+          : workspace.activeProjectId;
+      const nextStore: WorkspaceStoreState = {
+        ...workspace,
+        activeProjectId: nextActive,
+        projects: remaining,
+      };
+      if (workspace.activeProjectId === projectId) {
+        loadProjectIntoEditor(nextActive, nextStore);
+      } else {
+        setWorkspace(nextStore);
+        saveWorkspaceStore(nextStore);
+      }
+      showToast('Deleted project');
+    },
+    [workspace, loadProjectIntoEditor, showToast],
+  );
+
+  const handleCreateFolder = useCallback(
+    (name: string) => {
+      const nextStore: WorkspaceStoreState = {
+        ...workspace,
+        folders: [...workspace.folders, { id: nextId('folder'), name }],
+      };
+      setWorkspace(nextStore);
+      saveWorkspaceStore(nextStore);
+    },
+    [workspace],
+  );
+
+  const handleSaveSnapshot = useCallback(
+    (label = '') => {
+      const currentProj = {
+        ...activeProject,
+        objects,
+        entities2d,
+        blocks2d,
+        sheetConfig,
+        layers,
+        terrainConfig,
+        sunConfig,
+        cadSettings,
+      };
+      const snap = createSnapshotForProject(currentProj, label);
+      const nextStore: WorkspaceStoreState = {
+        ...workspace,
+        projects: workspace.projects.map((p) =>
+          p.id === activeProject.id
+            ? {
+                ...currentProj,
+                updatedAt: Date.now(),
+                snapshots: [snap, ...p.snapshots].slice(0, 20),
+              }
+            : p,
+        ),
+      };
+      setWorkspace(nextStore);
+      saveWorkspaceStore(nextStore);
+      clearCrashRecovery();
+      showToast(`Saved snapshot "${snap.label}"`);
+    },
+    [
+      activeProject,
+      objects,
+      entities2d,
+      blocks2d,
+      sheetConfig,
+      layers,
+      terrainConfig,
+      sunConfig,
+      cadSettings,
+      workspace,
+      showToast,
+    ],
+  );
+
+  const handleRestoreSnapshot = useCallback(
+    (snapshotId: string) => {
+      const snap = activeProject.snapshots.find((s) => s.id === snapshotId);
+      if (!snap) return;
+      setLayers(snap.layers);
+      if (snap.sheetConfig) setSheetConfig(snap.sheetConfig);
+      setTerrainConfig(snap.terrainConfig);
+      setSunConfig(snap.sunConfig);
+      setHistoryState((prev) => {
+        const sliced = prev.entries.slice(0, prev.index + 1);
+        const entry: HistoryEntry = {
+          id: nextId('hist'),
+          label: `Restore "${snap.label}"`,
+          timestamp: Date.now(),
+          objects: snap.objects,
+          entities2d: snap.entities2d ?? entities2d,
+          blocks2d: snap.blocks2d ?? blocks2d,
+        };
+        const appended = [...sliced, entry].slice(-40);
+        return { entries: appended, index: appended.length - 1 };
+      });
+      setSelectedId(snap.objects[0]?.id || null);
+      showToast(`Restored snapshot "${snap.label}"`);
+    },
+    [activeProject, entities2d, blocks2d, showToast],
+  );
+
+  const handleApplyLayoutPreset = useCallback(
+    (preset: WorkspaceLayoutPreset) => {
+      setLayoutPreset(preset);
+      if (preset === 'modeling') {
+        setWorkspaceMode('object');
+        setLeftDockOpen(true);
+        setLeftDockTab('assets');
+        setInspectorOpen(true);
+        setInspectorTab('properties');
+        setCadSettings((p) => ({
+          ...p,
+          viewportLayout: 'single',
+          quadView: false,
+          orthographic: false,
+        }));
+      } else if (preset === 'drafting') {
+        setWorkspaceMode('draft');
+        setLeftDockOpen(true);
+        setLeftDockTab('tool');
+        setInspectorOpen(true);
+        setInspectorTab('simulations');
+        setCadSettings((p) => ({
+          ...p,
+          viewportLayout: 'dual',
+          quadView: false,
+          orthographic: true,
+        }));
+        viewportRef.current?.setCameraPreset('top');
+      } else if (preset === 'bim') {
+        setWorkspaceMode('object');
+        setLeftDockOpen(true);
+        setLeftDockTab('outliner');
+        setInspectorOpen(true);
+        setInspectorTab('properties');
+        setCadSettings((p) => ({
+          ...p,
+          viewportLayout: 'single',
+          quadView: false,
+        }));
+      } else if (preset === 'rendering') {
+        setWorkspaceMode('object');
+        setShadingMode('pbr');
+        setSunConfig((p) => ({ ...p, skyAtmosphere: true }));
+        setLeftDockOpen(false);
+        setInspectorOpen(true);
+        setInspectorTab('simulations');
+        setCadSettings((p) => ({
+          ...p,
+          viewportLayout: 'single',
+          quadView: false,
+          orthographic: false,
+        }));
+      } else if (preset === 'minimal') {
+        setLeftDockOpen(false);
+        setInspectorOpen(false);
+        setCadSettings((p) => ({
+          ...p,
+          viewportLayout: 'single',
+          quadView: false,
+        }));
+      }
+      showToast(`Workspace: ${preset.toUpperCase()}`);
+    },
+    [showToast],
+  );
+
+  const handleCycleViewportLayout = useCallback(() => {
+    setCadSettings((prev) => {
+      const cur: ViewportLayoutMode =
+        prev.viewportLayout || (prev.quadView ? 'quad' : 'single');
+      const next: ViewportLayoutMode =
+        cur === 'single' ? 'dual' : cur === 'dual' ? 'quad' : 'single';
+      return {
+        ...prev,
+        viewportLayout: next,
+        quadView: next === 'quad',
+      };
+    });
+  }, []);
+
+  const handleCycleUnits = useCallback(() => {
+    setCadSettings((prev) => {
+      const next: Record<UnitSystem, UnitSystem> = {
+        m: 'cm',
+        cm: 'mm',
+        mm: 'm',
+      };
+      return { ...prev, units: next[prev.units] };
+    });
+  }, []);
+
+  const commandPaletteItems = useMemo<CommandPaletteItem[]>(() => {
+    const shortcutFor = (id: string) =>
+      shortcuts.find((s) => s.id === id)?.keyCombo;
+    return [
+      {
+        id: 'cmd-save-snap',
+        label: 'Save Project Version Snapshot',
+        category: 'Project',
+        shortcut: shortcutFor('save_project') || 'Ctrl+S',
+        action: () => handleSaveSnapshot(),
+      },
+      {
+        id: 'cmd-projects',
+        label: 'Open Projects & Version Manager',
+        category: 'Project',
+        action: () => setProjectsModalOpen(true),
+      },
+      {
+        id: 'cmd-shortcuts',
+        label: 'Customize Keyboard Shortcuts',
+        category: 'Project',
+        action: () => setShortcutsModalOpen(true),
+      },
+      {
+        id: 'cmd-theme',
+        label: `Switch to ${theme === 'dark' ? 'Light' : 'Dark'} Theme`,
+        category: 'Workspace',
+        action: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
+      },
+      {
+        id: 'cmd-fullscreen',
+        label: 'Toggle Fullscreen Viewport',
+        category: 'Workspace',
+        shortcut: shortcutFor('fullscreen') || 'Alt+F',
+        action: handleToggleFullscreen,
+      },
+      {
+        id: 'cmd-layout-modeling',
+        label: 'Layout: 3D Modeling',
+        category: 'Workspace',
+        action: () => handleApplyLayoutPreset('modeling'),
+      },
+      {
+        id: 'cmd-layout-drafting',
+        label: 'Layout: 2D/3D Drafting Split',
+        category: 'Workspace',
+        action: () => handleApplyLayoutPreset('drafting'),
+      },
+      {
+        id: 'cmd-layout-bim',
+        label: 'Layout: BIM & Outliner',
+        category: 'Workspace',
+        action: () => handleApplyLayoutPreset('bim'),
+      },
+      {
+        id: 'cmd-layout-render',
+        label: 'Layout: Sun & Atmospheric Render',
+        category: 'Workspace',
+        action: () => handleApplyLayoutPreset('rendering'),
+      },
+      {
+        id: 'cmd-layout-minimal',
+        label: 'Layout: Minimal Viewport',
+        category: 'Workspace',
+        action: () => handleApplyLayoutPreset('minimal'),
+      },
+      {
+        id: 'cmd-viewport-cycle',
+        label: 'Cycle Viewport Split (Single / Dual / Quad)',
+        category: 'View',
+        action: handleCycleViewportLayout,
+      },
+      {
+        id: 'cmd-viewport-dual',
+        label: 'Viewport: Dual Plan + 3D Split',
+        category: 'View',
+        action: () =>
+          setCadSettings((p) => ({
+            ...p,
+            viewportLayout: 'dual',
+            quadView: false,
+          })),
+      },
+      {
+        id: 'cmd-viewport-quad',
+        label: 'Viewport: Quad CAD Split (4 Views)',
+        category: 'View',
+        action: () =>
+          setCadSettings((p) => ({
+            ...p,
+            viewportLayout: 'quad',
+            quadView: true,
+          })),
+      },
+      {
+        id: 'cmd-cam-persp',
+        label: 'Camera: Perspective Reset',
+        category: 'View',
+        action: () => viewportRef.current?.setCameraPreset('persp'),
+      },
+      {
+        id: 'cmd-cam-top',
+        label: 'Camera: Top Orthographic',
+        category: 'View',
+        shortcut: shortcutFor('view_top') || '7',
+        action: () => viewportRef.current?.setCameraPreset('top'),
+      },
+      {
+        id: 'cmd-cam-bottom',
+        label: 'Camera: Bottom Orthographic',
+        category: 'View',
+        action: () => viewportRef.current?.setCameraPreset('bottom'),
+      },
+      {
+        id: 'cmd-cam-front',
+        label: 'Camera: Front Orthographic',
+        category: 'View',
+        shortcut: shortcutFor('view_front') || '1',
+        action: () => viewportRef.current?.setCameraPreset('front'),
+      },
+      {
+        id: 'cmd-cam-back',
+        label: 'Camera: Back Orthographic',
+        category: 'View',
+        action: () => viewportRef.current?.setCameraPreset('back'),
+      },
+      {
+        id: 'cmd-cam-right',
+        label: 'Camera: Right Orthographic',
+        category: 'View',
+        shortcut: shortcutFor('view_right') || '3',
+        action: () => viewportRef.current?.setCameraPreset('right'),
+      },
+      {
+        id: 'cmd-cam-left',
+        label: 'Camera: Left Orthographic',
+        category: 'View',
+        action: () => viewportRef.current?.setCameraPreset('left'),
+      },
+      {
+        id: 'cmd-cam-iso',
+        label: 'Camera: Isometric 3D',
+        category: 'View',
+        action: () => viewportRef.current?.setCameraPreset('iso'),
+      },
+      {
+        id: 'cmd-ortho',
+        label: 'Toggle Perspective / Orthographic',
+        category: 'View',
+        shortcut: shortcutFor('toggle_ortho') || 'O',
+        action: () =>
+          setCadSettings((p) => ({ ...p, orthographic: !p.orthographic })),
+      },
+      {
+        id: 'cmd-shading-pbr',
+        label: 'Shading: Rendered PBR',
+        category: 'View',
+        action: () => setShadingMode('pbr'),
+      },
+      {
+        id: 'cmd-shading-tech',
+        label: 'Shading: Technical Blueprint',
+        category: 'View',
+        action: () => setShadingMode('technical'),
+      },
+      {
+        id: 'cmd-shading-wire',
+        label: 'Shading: Wireframe',
+        category: 'View',
+        action: () => setShadingMode('wireframe'),
+      },
+      {
+        id: 'cmd-undo',
+        label: 'Undo Last Operation',
+        category: 'Edit',
+        shortcut: shortcutFor('undo') || 'Ctrl+Z',
+        action: handleUndo,
+      },
+      {
+        id: 'cmd-redo',
+        label: 'Redo Operation',
+        category: 'Edit',
+        shortcut: shortcutFor('redo') || 'Ctrl+Y',
+        action: handleRedo,
+      },
+      {
+        id: 'cmd-add-wall',
+        label: 'Add Architectural Wall',
+        category: 'Add',
+        action: () => handleAddObject('wall'),
+      },
+      {
+        id: 'cmd-add-curtain',
+        label: 'Add Curtain Glazing Wall',
+        category: 'Add',
+        action: () => handleAddObject('window_wall'),
+      },
+      {
+        id: 'cmd-add-column',
+        label: 'Add Structural Column',
+        category: 'Add',
+        action: () => handleAddObject('column'),
+      },
+      {
+        id: 'cmd-add-stair',
+        label: 'Add Staircase',
+        category: 'Add',
+        action: () => handleAddObject('staircase'),
+      },
+      {
+        id: 'cmd-add-sofa',
+        label: 'Add Lounge Sofa',
+        category: 'Add',
+        action: () => handleAddObject('sofa'),
+      },
+      {
+        id: 'cmd-add-box',
+        label: 'Add Cube Primitive',
+        category: 'Add',
+        action: () => handleAddObject('box'),
+      },
+      {
+        id: 'cmd-add-gear',
+        label: 'Add Mechanical Spur Gear',
+        category: 'Add',
+        action: () => handleAddObject('gear'),
+      },
+      {
+        id: 'cmd-add-total-station',
+        label: 'Add Survey Total Station',
+        category: 'Construction',
+        action: () => handleAddObject('total_station'),
+      },
+      {
+        id: 'cmd-add-laser-level',
+        label: 'Add Rotary Laser Level',
+        category: 'Construction',
+        action: () => handleAddObject('laser_level'),
+      },
+      {
+        id: 'cmd-add-tower-crane',
+        label: 'Add Tower Crane',
+        category: 'Construction',
+        action: () => handleAddObject('tower_crane'),
+      },
+      {
+        id: 'cmd-add-scaffold',
+        label: 'Add Modular Scaffolding Bay',
+        category: 'Construction',
+        action: () => handleAddObject('scaffolding'),
+      },
+      {
+        id: 'cmd-add-footing',
+        label: 'Add Rebar Pad Footing',
+        category: 'Construction',
+        action: () => handleAddObject('rebar_footing'),
+      },
+      {
+        id: 'cmd-add-ibeam',
+        label: 'Add Steel Wide-Flange I-Beam',
+        category: 'Construction',
+        action: () => handleAddObject('steel_ibeam'),
+      },
+      {
+        id: 'cmd-add-duct',
+        label: 'Add MEP HVAC Supply Duct',
+        category: 'Construction',
+        action: () => handleAddObject('mep_duct'),
+      },
+      {
+        id: 'cmd-add-railing',
+        label: 'Add Glass Safety Guardrail',
+        category: 'Construction',
+        action: () => handleAddObject('railing'),
+      },
+      {
+        id: 'cmd-add-floodlight',
+        label: 'Add Construction Site Floodlight',
+        category: 'Construction',
+        action: () => handleAddObject('studio_light'),
+      },
+      {
+        id: 'cmd-mode-cad2d',
+        label: 'Open 2D CAD Sheet Workspace',
+        category: 'Workspace',
+        action: () => handleChangeMode('cad2d'),
+      },
+      {
+        id: 'cmd-tab-boq',
+        label: 'Open BIM Quantity Takeoff & Clash Inspector',
+        category: 'Workspace',
+        action: () => {
+          setInspectorOpen(true);
+          setInspectorTab('bim');
+        },
+      },
+      {
+        id: 'cmd-export-glb',
+        label: 'Export Scene (.glb)',
+        category: 'Export',
+        action: () => viewportRef.current?.exportGLB(),
+      },
+      {
+        id: 'cmd-export-png',
+        label: 'Render Image Snapshot (.png)',
+        category: 'Export',
+        action: () => viewportRef.current?.exportPNG(),
+      },
+      {
+        id: 'cmd-export-dxf',
+        label: 'Export 2D CAD Drawing (.dxf)',
+        category: 'Export',
+        action: () => {
+          export2DToDXF(entities2d, blocks2d);
+          showToast('Exported 2D CAD (.dxf)');
+        },
+      },
+      {
+        id: 'cmd-export-svg',
+        label: 'Export Technical Sheet (.svg)',
+        category: 'Export',
+        action: () => {
+          export2DToSVG(entities2d, blocks2d, sheetConfig);
+          showToast('Exported 2D Sheet (.svg)');
+        },
+      },
+      {
+        id: 'cmd-export-boq',
+        label: 'Export Construction BOQ Schedule (.csv)',
+        category: 'Export',
+        action: () => {
+          exportBOQToCSV(computeProjectBOQ(objects), activeProject.name);
+          showToast('Exported Quantity BOQ (.csv)');
+        },
+      },
+    ];
+  }, [
+    theme,
+    shortcuts,
+    handleSaveSnapshot,
+    handleToggleFullscreen,
+    handleApplyLayoutPreset,
+    handleCycleViewportLayout,
+    handleUndo,
+    handleRedo,
+    handleAddObject,
+    handleChangeMode,
+    entities2d,
+    blocks2d,
+    sheetConfig,
+    objects,
+    activeProject.name,
+    showToast,
+  ]);
+
+  // Customizable Global Keyboard Shortcuts
   useEffect(() => {
+    const getCombo = (id: string) =>
+      shortcuts.find((s) => s.id === id)?.keyCombo || '';
+
     const onKeyDown = (e: KeyboardEvent) => {
+      if (shortcutsModalOpen) return;
+
       const target = e.target as HTMLElement | null;
-      if (
+      const isInput =
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
+          target.isContentEditable);
+
+      if (matchesShortcut(e, getCombo('command_palette'))) {
+        e.preventDefault();
+        if (!e.repeat) setCommandPaletteOpen((v) => !v);
+        return;
+      }
+      if (matchesShortcut(e, getCombo('save_project'))) {
+        e.preventDefault();
+        if (!e.repeat) handleSaveSnapshot();
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+      if (isInput || commandPaletteOpen || projectsModalOpen) return;
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === 'z'
+      ) {
         e.preventDefault();
         handleRedo();
         return;
       }
-      if (e.shiftKey && e.key.toLowerCase() === 'd' && selectedId) {
+      if (matchesShortcut(e, getCombo('undo'))) {
         e.preventDefault();
-        handleDuplicateObject(selectedId);
+        handleUndo();
+        return;
+      }
+      if (matchesShortcut(e, getCombo('redo'))) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (matchesShortcut(e, getCombo('duplicate')) && selectedId) {
+        e.preventDefault();
+        if (!e.repeat) handleDuplicateObject(selectedId);
+        return;
+      }
+      if (matchesShortcut(e, getCombo('fullscreen'))) {
+        e.preventDefault();
+        if (!e.repeat) handleToggleFullscreen();
         return;
       }
 
@@ -963,60 +1992,68 @@ export default function App() {
           return;
         }
         if (key === 'e' && editSubMode === 'face') {
-          handleExtrudeFace();
+          if (!e.repeat) handleExtrudeFace();
           return;
         }
         if (key === 'i' && editSubMode === 'face') {
-          handleInsetFace();
+          if (!e.repeat) handleInsetFace();
           return;
         }
         if (key === 'x' && editSubMode === 'face') {
-          handleDeleteFace();
+          if (!e.repeat) handleDeleteFace();
           return;
         }
       }
 
-      switch (key) {
-        case 'q':
-          setTransformTool('select');
-          break;
-        case 'g':
-          setWorkspaceMode('object');
-          setTransformTool('translate');
-          break;
-        case 'r':
-          setWorkspaceMode('object');
-          setTransformTool('rotate');
-          break;
-        case 's':
-          setWorkspaceMode('object');
-          setTransformTool('scale');
-          break;
-        case 'h':
-          setHudHidden((v) => !v);
-          break;
-        case 'f':
-          viewportRef.current?.focusSelected();
-          break;
-        case 'tab':
-          e.preventDefault();
+      if (matchesShortcut(e, getCombo('select'))) {
+        setTransformTool('select');
+      } else if (matchesShortcut(e, getCombo('translate'))) {
+        setWorkspaceMode('object');
+        setTransformTool('translate');
+      } else if (matchesShortcut(e, getCombo('rotate'))) {
+        setWorkspaceMode('object');
+        setTransformTool('rotate');
+      } else if (matchesShortcut(e, getCombo('scale'))) {
+        setWorkspaceMode('object');
+        setTransformTool('scale');
+      } else if (matchesShortcut(e, getCombo('toggle_hud'))) {
+        if (!e.repeat) setHudHidden((v) => !v);
+      } else if (matchesShortcut(e, getCombo('focus'))) {
+        viewportRef.current?.focusSelected();
+      } else if (matchesShortcut(e, getCombo('toggle_ortho'))) {
+        if (!e.repeat) {
+          setCadSettings((p) => ({ ...p, orthographic: !p.orthographic }));
+        }
+      } else if (matchesShortcut(e, getCombo('view_top'))) {
+        viewportRef.current?.setCameraPreset('top');
+      } else if (matchesShortcut(e, getCombo('view_front'))) {
+        viewportRef.current?.setCameraPreset('front');
+      } else if (matchesShortcut(e, getCombo('view_right'))) {
+        viewportRef.current?.setCameraPreset('right');
+      } else if (matchesShortcut(e, getCombo('toggle_edit'))) {
+        e.preventDefault();
+        if (!e.repeat) {
           handleChangeMode(workspaceMode === 'edit' ? 'object' : 'edit');
-          break;
-        case 'delete':
-        case 'backspace':
-          if (selectedId && workspaceMode === 'object') {
-            handleDeleteObject(selectedId);
-          }
-          break;
-        case 'escape':
-          viewportRef.current?.cancelDraft();
-          break;
+        }
+      } else if (
+        matchesShortcut(e, getCombo('delete')) &&
+        selectedId &&
+        workspaceMode === 'object'
+      ) {
+        handleDeleteObject(selectedId);
+      } else if (key === 'escape') {
+        viewportRef.current?.cancelDraft();
+        setContextMenu(null);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    shortcuts,
+    shortcutsModalOpen,
+    commandPaletteOpen,
+    projectsModalOpen,
     handleUndo,
     handleRedo,
     handleDuplicateObject,
@@ -1025,6 +2062,8 @@ export default function App() {
     handleExtrudeFace,
     handleInsetFace,
     handleDeleteFace,
+    handleSaveSnapshot,
+    handleToggleFullscreen,
     selectedId,
     workspaceMode,
     editSubMode,
@@ -1036,78 +2075,156 @@ export default function App() {
     return `${meters.toFixed(2)} m`;
   };
 
+  const activeLayoutMode: ViewportLayoutMode =
+    cadSettings.viewportLayout || (cadSettings.quadView ? 'quad' : 'single');
+
+  // Re-sync NavCube orientation whenever it remounts (e.g. toggling HUD or layout)
+  useEffect(() => {
+    if (hudHidden) return;
+    const raf = window.requestAnimationFrame(() => {
+      const q = viewportRef.current?.getCameraQuaternion();
+      if (q) navCubeRef.current?.applyCameraQuaternion(q);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [hudHidden, activeLayoutMode]);
+
+  const contextTargetObject = useMemo(
+    () =>
+      contextMenu?.objectId
+        ? objects.find((o) => o.id === contextMenu.objectId) || null
+        : null,
+    [contextMenu, objects],
+  );
+
   return (
-    <div className="w-screen h-screen flex flex-col bg-[#1D1D1D] text-[#E5E5E5] overflow-hidden">
+    <div className="w-screen h-screen flex flex-col bg-[var(--cad-bg)] text-[var(--cad-text)] overflow-hidden">
       {!hudHidden && (
         <TopBar
+          projectName={activeProject.name}
           workspaceMode={workspaceMode}
+          layoutPreset={layoutPreset}
+          theme={theme}
           hasSelection={Boolean(selectedObject)}
+          leftDockOpen={leftDockOpen}
           inspectorOpen={inspectorOpen}
+          isFullscreen={isFullscreen}
           onChangeMode={handleChangeMode}
+          onChangeLayoutPreset={handleApplyLayoutPreset}
+          onToggleLeftDock={() => setLeftDockOpen((v) => !v)}
           onToggleInspector={() => setInspectorOpen((v) => !v)}
+          onToggleTheme={() =>
+            setTheme((t) => (t === 'dark' ? 'light' : 'dark'))
+          }
+          onToggleFullscreen={handleToggleFullscreen}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onOpenProjects={() => setProjectsModalOpen(true)}
+          onSaveSnapshot={() => handleSaveSnapshot()}
+          onOpenShortcuts={() => setShortcutsModalOpen(true)}
           onLoadPreset={handleLoadPreset}
           onExportOBJ={() => viewportRef.current?.exportOBJ()}
           onExportSTL={() => viewportRef.current?.exportSTL()}
           onExportGLB={() => viewportRef.current?.exportGLB()}
           onExportJSON={() => exportProjectJSON(objects, layers)}
           onExportPNG={() => viewportRef.current?.exportPNG()}
+          onExportDXF={() => {
+            export2DToDXF(entities2d, blocks2d);
+            showToast('Exported 2D CAD Plan (.dxf)');
+          }}
+          onExportSVG={() => {
+            export2DToSVG(entities2d, blocks2d, sheetConfig);
+            showToast('Exported Drawing Sheet (.svg)');
+          }}
+          onExportBOQ={() => {
+            exportBOQToCSV(computeProjectBOQ(objects), activeProject.name);
+            showToast('Exported Quantity Takeoff (.csv)');
+          }}
           onImportFile={handleImportFile}
         />
       )}
 
+      {/* Crash Recovery Banner (if an interrupted unsaved session exists) */}
+      {crashRecoveryBanner && (
+        <div className="px-3 py-1.5 bg-[var(--cad-surface-alt)] border-b border-[var(--cad-accent)]/60 flex items-center justify-between gap-2 text-xs z-30 shrink-0">
+          <span>
+            Unsaved session found for &ldquo;{crashRecoveryBanner.projectName}
+            &rdquo; ({crashRecoveryBanner.objects.length} objects). Restore
+            unsaved work?
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setLayers(crashRecoveryBanner.layers);
+                if (crashRecoveryBanner.sheetConfig) {
+                  setSheetConfig(crashRecoveryBanner.sheetConfig);
+                }
+                setTerrainConfig(crashRecoveryBanner.terrainConfig);
+                setSunConfig(crashRecoveryBanner.sunConfig);
+                setCadSettings(crashRecoveryBanner.cadSettings);
+                setHistoryState((prev) => {
+                  const sliced = prev.entries.slice(0, prev.index + 1);
+                  const entry: HistoryEntry = {
+                    id: nextId('hist'),
+                    label: 'Recovered Unsaved Session',
+                    timestamp: Date.now(),
+                    objects: crashRecoveryBanner.objects,
+                    entities2d: crashRecoveryBanner.entities2d || [],
+                    blocks2d: crashRecoveryBanner.blocks2d || [],
+                  };
+                  const appended = [...sliced, entry].slice(-40);
+                  return { entries: appended, index: appended.length - 1 };
+                });
+                setWorkspace((prev) => {
+                  const nextStore: WorkspaceStoreState = {
+                    ...prev,
+                    projects: prev.projects.map((p) =>
+                      p.id === prev.activeProjectId
+                        ? {
+                            ...p,
+                            updatedAt: Date.now(),
+                            objects: crashRecoveryBanner.objects,
+                            entities2d: crashRecoveryBanner.entities2d || p.entities2d,
+                            blocks2d: crashRecoveryBanner.blocks2d || p.blocks2d,
+                            sheetConfig: crashRecoveryBanner.sheetConfig || p.sheetConfig,
+                            layers: crashRecoveryBanner.layers,
+                            terrainConfig: crashRecoveryBanner.terrainConfig,
+                            sunConfig: crashRecoveryBanner.sunConfig,
+                            cadSettings: crashRecoveryBanner.cadSettings,
+                          }
+                        : p,
+                    ),
+                  };
+                  saveWorkspaceStore(nextStore);
+                  return nextStore;
+                });
+                clearCrashRecovery();
+                setCrashRecoveryBanner(null);
+                showToast('Recovered unsaved session');
+              }}
+              className="px-2.5 py-0.5 rounded bg-[var(--cad-accent)] text-[var(--cad-accent-ink)] font-semibold"
+            >
+              Restore
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearCrashRecovery();
+                setCrashRecoveryBanner(null);
+              }}
+              className="px-2 py-0.5 rounded border border-[var(--cad-border)] text-[var(--cad-text-muted)] hover:text-[var(--cad-text)]"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="relative flex-1 flex min-h-0 overflow-hidden">
         {!hudHidden && (
-          <div className="absolute left-2.5 top-2.5 z-20 pointer-events-auto">
-            <LeftToolRail
-              workspaceMode={workspaceMode}
-              transformTool={transformTool}
-              transformSpace={cadSettings.transformSpace}
-              editSubMode={editSubMode}
-              sculptBrush={sculptBrush}
-              draftTool={draftTool}
-              hasSelection={Boolean(selectedObject)}
-              hasSelectedFace={selectedFaceIndex !== null}
-              onSelectTransformTool={setTransformTool}
-              onToggleTransformSpace={() =>
-                setCadSettings((p) => ({
-                  ...p,
-                  transformSpace:
-                    p.transformSpace === 'world' ? 'local' : 'world',
-                }))
-              }
-              onSelectEditSubMode={(sub) => {
-                setEditSubMode(sub);
-                setSelectedVertexIndex(null);
-                setSelectedFaceIndex(null);
-              }}
-              onSelectSculptBrush={setSculptBrush}
-              onSelectDraftTool={setDraftTool}
-              onAddObject={handleAddObject}
-              onDuplicateSelected={() =>
-                selectedId && handleDuplicateObject(selectedId)
-              }
-              onDeleteSelected={() =>
-                selectedId && handleDeleteObject(selectedId)
-              }
-              onGroundSelected={() =>
-                selectedId && handleGroundObject(selectedId)
-              }
-              onSubdivideSelected={() =>
-                selectedId && handleSubdivideObject(selectedId)
-              }
-              onSmoothSelected={() =>
-                selectedId && handleSmoothObject(selectedId)
-              }
-              onExtrudeFace={handleExtrudeFace}
-              onInsetFace={handleInsetFace}
-              onDeleteFace={handleDeleteFace}
-            />
-          </div>
-        )}
-
-        <main className="relative flex-1 min-w-0 h-full">
-          <ViewportCanvas
-            ref={viewportRef}
+          <LeftDockPanel
+            open={leftDockOpen}
+            width={leftDockWidth}
+            activeTab={leftDockTab}
             objects={objects}
             layers={layers}
             selectedId={selectedId}
@@ -1118,33 +2235,218 @@ export default function App() {
             sculptRadius={sculptRadius}
             sculptStrength={sculptStrength}
             draftTool={draftTool}
-            shadingMode={shadingMode}
             cadSettings={cadSettings}
-            terrainConfig={terrainConfig}
-            sunConfig={sunConfig}
-            measurements={measurements}
-            selectedVertexIndex={selectedVertexIndex}
-            selectedFaceIndex={selectedFaceIndex}
-            onSelectObject={setSelectedId}
-            onSelectVertex={setSelectedVertexIndex}
-            onSelectFace={setSelectedFaceIndex}
-            onCommitTransform={handleCommitTransform}
-            onCommitVertexEdit={handleCommitVertexEdit}
-            onCompleteDraftWall={handleCompleteDraftWall}
-            onCompleteDraftRect={handleCompleteDraftRect}
-            onCompleteDraftCircle={handleCompleteDraftCircle}
-            onCompleteDraftPolyline={handleCompleteDraftPolyline}
-            onCompleteDraftArc={handleCompleteDraftArc}
-            onAddMeasurement={handleAddMeasurement}
-            onDraftHudUpdate={setDraftHud}
-            onStatsUpdate={setStats}
-            onAdvanceSunTime={handleAdvanceSunTime}
+            onChangeWidth={setLeftDockWidth}
+            onChangeTab={setLeftDockTab}
+            onClose={() => setLeftDockOpen(false)}
+            onAddObject={handleAddObject}
+            onSelectObject={(id) => {
+              setSelectedId(id);
+              setSelectedVertexIndex(null);
+              setSelectedFaceIndex(null);
+            }}
+            onFocusObject={(id) => {
+              setSelectedId(id);
+              viewportRef.current?.focusSelected(id);
+            }}
+            onUpdateObject={handleUpdateObject}
+            onDeleteObject={handleDeleteObject}
+            onContextMenuObject={(x, y, id) =>
+              setContextMenu({ x, y, objectId: id })
+            }
+            onSelectTransformTool={(t) => {
+              setWorkspaceMode('object');
+              setTransformTool(t);
+            }}
+            onUpdateCadSettings={(patch) =>
+              setCadSettings((prev) => ({ ...prev, ...patch }))
+            }
+            onSelectEditSubMode={(sub) => {
+              setEditSubMode(sub);
+              setSelectedVertexIndex(null);
+              setSelectedFaceIndex(null);
+            }}
+            onSubdivideSelected={() =>
+              selectedId && handleSubdivideObject(selectedId)
+            }
+            onSmoothSelected={() =>
+              selectedId && handleSmoothObject(selectedId)
+            }
+            onUpdateSculpt={(patch) => {
+              if (patch.brush) setSculptBrush(patch.brush);
+              if (patch.radius !== undefined) setSculptRadius(patch.radius);
+              if (patch.strength !== undefined)
+                setSculptStrength(patch.strength);
+            }}
+            onSelectDraftTool={setDraftTool}
           />
+        )}
+
+        <main className="relative flex-1 min-w-0 h-full">
+          {workspaceMode === 'cad2d' && (
+            <div className="absolute inset-0 z-20 bg-[var(--cad-bg)]">
+              <Cad2DCanvas
+                entities={entities2d}
+                blocks={blocks2d}
+                sheetConfig={sheetConfig}
+                layers={layers}
+                objects3d={objects}
+                gridSnap={cadSettings.gridSnap}
+                theme={theme}
+                onChangeEntities={(next, label) =>
+                  commit2DEntities(next, label || '2D CAD Edit')
+                }
+                onChangeBlocks={commit2DBlocks}
+                onChangeSheetConfig={(patch) =>
+                  setSheetConfig((prev) => ({ ...prev, ...patch }))
+                }
+                onExtrudeTo3D={(created) => {
+                  if (created.length === 0) return;
+                  commitObjects(
+                    [...objects, ...created],
+                    `Extrude ${created.length} 2D Element(s) to 3D`,
+                  );
+                  setSelectedId(created[0].id);
+                  setWorkspaceMode('object');
+                  showToast(
+                    `Extruded ${created.length} element(s) into 3D scene`,
+                  );
+                }}
+                onToast={showToast}
+              />
+            </div>
+          )}
+
+          {!hudHidden && workspaceMode !== 'cad2d' && (
+            <div className="absolute left-2.5 top-2.5 z-20 pointer-events-auto">
+              <LeftToolRail
+                workspaceMode={workspaceMode}
+                transformTool={transformTool}
+                transformSpace={cadSettings.transformSpace}
+                editSubMode={editSubMode}
+                sculptBrush={sculptBrush}
+                draftTool={draftTool}
+                hasSelection={Boolean(selectedObject)}
+                hasSelectedFace={selectedFaceIndex !== null}
+                onSelectTransformTool={setTransformTool}
+                onToggleTransformSpace={() =>
+                  setCadSettings((p) => ({
+                    ...p,
+                    transformSpace:
+                      p.transformSpace === 'world' ? 'local' : 'world',
+                  }))
+                }
+                onSelectEditSubMode={(sub) => {
+                  setEditSubMode(sub);
+                  setSelectedVertexIndex(null);
+                  setSelectedFaceIndex(null);
+                }}
+                onSelectSculptBrush={setSculptBrush}
+                onSelectDraftTool={setDraftTool}
+                onAddObject={handleAddObject}
+                onDuplicateSelected={() =>
+                  selectedId && handleDuplicateObject(selectedId)
+                }
+                onDeleteSelected={() =>
+                  selectedId && handleDeleteObject(selectedId)
+                }
+                onGroundSelected={() =>
+                  selectedId && handleGroundObject(selectedId)
+                }
+                onSubdivideSelected={() =>
+                  selectedId && handleSubdivideObject(selectedId)
+                }
+                onSmoothSelected={() =>
+                  selectedId && handleSmoothObject(selectedId)
+                }
+                onExtrudeFace={handleExtrudeFace}
+                onInsetFace={handleInsetFace}
+                onDeleteFace={handleDeleteFace}
+              />
+            </div>
+          )}
+
+          {/* Interactive 3D Navigation Cube */}
+          {!hudHidden && workspaceMode !== 'cad2d' && (
+            <div className="hidden sm:block absolute top-2.5 right-3 z-20">
+              <NavCube
+                ref={navCubeRef}
+                orthographic={cadSettings.orthographic}
+                onSelectPreset={(preset) =>
+                  viewportRef.current?.setCameraPreset(preset)
+                }
+                onToggleOrtho={() =>
+                  setCadSettings((p) => ({
+                    ...p,
+                    orthographic: !p.orthographic,
+                  }))
+                }
+                onOrbitDelta={(dx, dy) =>
+                  viewportRef.current?.orbitByDelta(dx, dy)
+                }
+              />
+            </div>
+          )}
+
+          <div
+            className={
+              workspaceMode === 'cad2d' ? 'hidden' : 'w-full h-full'
+            }
+          >
+            <ViewportCanvas
+              ref={viewportRef}
+              objects={objects}
+              entities2d={entities2d}
+              blocks2d={blocks2d}
+              layers={layers}
+              selectedId={selectedId}
+              theme={theme}
+              hudHidden={hudHidden}
+              workspaceMode={workspaceMode}
+              transformTool={transformTool}
+              editSubMode={editSubMode}
+              sculptBrush={sculptBrush}
+              sculptRadius={sculptRadius}
+              sculptStrength={sculptStrength}
+              draftTool={draftTool}
+              shadingMode={shadingMode}
+              cadSettings={cadSettings}
+              terrainConfig={terrainConfig}
+              sunConfig={sunConfig}
+              measurements={measurements}
+              selectedVertexIndex={selectedVertexIndex}
+              selectedFaceIndex={selectedFaceIndex}
+              onSelectObject={setSelectedId}
+              onSelectVertex={setSelectedVertexIndex}
+              onSelectFace={setSelectedFaceIndex}
+              onCommitTransform={handleCommitTransform}
+              onCommitVertexEdit={handleCommitVertexEdit}
+              onCompleteDraftWall={handleCompleteDraftWall}
+              onCompleteDraftRect={handleCompleteDraftRect}
+              onCompleteDraftCircle={handleCompleteDraftCircle}
+              onCompleteDraftPolyline={handleCompleteDraftPolyline}
+              onCompleteDraftArc={handleCompleteDraftArc}
+              onAddMeasurement={handleAddMeasurement}
+              onDraftHudUpdate={setDraftHud}
+              onStatsUpdate={setStats}
+              onAdvanceSunTime={handleAdvanceSunTime}
+              onCameraOrientation={(q) =>
+                navCubeRef.current?.applyCameraQuaternion(q)
+              }
+              onContextMenu={(x, y, objectId) =>
+                setContextMenu({ x, y, objectId })
+              }
+            />
+          </div>
 
           {/* Clean Blender-Style Unboxed Viewport Telemetry */}
-          {!hudHidden && !cadSettings.quadView && (
-            <div className="pointer-events-none absolute top-2.5 left-3 md:left-14 z-10 flex flex-col gap-1.5">
-              <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-[#9A9A9A]">
+          {!hudHidden && workspaceMode !== 'cad2d' && (
+            <div
+              className={`pointer-events-none absolute left-3 md:left-14 z-10 flex flex-col gap-1.5 ${
+                activeLayoutMode === 'single' ? 'top-2.5' : 'top-7'
+              }`}
+            >
+              <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-[var(--cad-text-muted)]">
                 <span>{stats.objects} obj</span>
                 <span aria-hidden="true">·</span>
                 <span>{stats.vertices.toLocaleString()} verts</span>
@@ -1155,7 +2457,7 @@ export default function App() {
                 {cadSettings.sectionAxis !== 'none' && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="text-[#E87D24]">
+                    <span className="text-[var(--cad-accent)]">
                       Cut {cadSettings.sectionAxis.toUpperCase()}=
                       {cadSettings.sectionOffset.toFixed(1)}m
                     </span>
@@ -1164,7 +2466,7 @@ export default function App() {
               </div>
 
               {workspaceMode === 'draft' && (
-                <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-[#242424] border border-[#3E3E3E] rounded px-2.5 py-1 text-[11px] font-mono-tabular text-[#E5E5E5] shadow-lg">
+                <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-[var(--cad-panel)] border border-[var(--cad-border-strong)] rounded px-2.5 py-1 text-[11px] font-mono-tabular text-[var(--cad-text)] shadow-lg">
                   <span>
                     {draftTool === 'wall' && 'Tap Start & End for Wall'}
                     {draftTool === 'window_wall' &&
@@ -1177,16 +2479,18 @@ export default function App() {
                       `Polyline (${draftHud.pointsCount} pts)`}
                   </span>
                   {draftHud.cursor && (
-                    <span className="text-[#B8B8B8]">
+                    <span className="text-[var(--cad-text-muted)]">
                       X:{draftHud.cursor.x.toFixed(2)} Z:
                       {draftHud.cursor.z.toFixed(2)}
                     </span>
                   )}
                   {draftHud.osnapActive && (
-                    <span className="text-[#E87D24] font-semibold">OSNAP</span>
+                    <span className="text-[var(--cad-accent)] font-semibold">
+                      OSNAP
+                    </span>
                   )}
                   {draftHud.segmentLength !== null && (
-                    <span className="text-[#E87D24]">
+                    <span className="text-[var(--cad-accent)]">
                       L:{formatUnit(draftHud.segmentLength)} ∠
                       {draftHud.segmentAngleDeg?.toFixed(0)}°
                     </span>
@@ -1195,7 +2499,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => viewportRef.current?.finishDraftPolyline()}
-                      className="px-2 py-0.5 rounded bg-[#E87D24] text-[#141414] font-sans font-semibold text-[11px]"
+                      className="px-2 py-0.5 rounded bg-[var(--cad-accent)] text-[var(--cad-accent-ink)] font-sans font-semibold text-[11px]"
                     >
                       Close &amp; Extrude
                     </button>
@@ -1204,7 +2508,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => viewportRef.current?.cancelDraft()}
-                      className="px-1.5 py-0.5 rounded bg-[#353535] text-[#E5E5E5] font-sans text-[11px]"
+                      className="px-1.5 py-0.5 rounded bg-[var(--cad-surface-alt)] text-[var(--cad-text)] font-sans text-[11px]"
                     >
                       Cancel
                     </button>
@@ -1213,7 +2517,7 @@ export default function App() {
               )}
 
               {workspaceMode === 'edit' && (
-                <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-[#242424] border border-[#3E3E3E] rounded px-2.5 py-1 text-[11px] text-[#E5E5E5]">
+                <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-[var(--cad-panel)] border border-[var(--cad-border-strong)] rounded px-2.5 py-1 text-[11px] text-[var(--cad-text)]">
                   <span>
                     {editSubMode === 'vertex'
                       ? 'Vertex Mode: Tap any vertex handle to drag'
@@ -1226,14 +2530,14 @@ export default function App() {
                       <button
                         type="button"
                         onClick={handleExtrudeFace}
-                        className="px-2 py-0.5 rounded bg-[#E87D24] text-[#141414] font-semibold"
+                        className="px-2 py-0.5 rounded bg-[var(--cad-accent)] text-[var(--cad-accent-ink)] font-semibold"
                       >
                         Extrude (E)
                       </button>
                       <button
                         type="button"
                         onClick={handleInsetFace}
-                        className="px-2 py-0.5 rounded bg-[#353535] text-[#E5E5E5] border border-[#4A4A4A]"
+                        className="px-2 py-0.5 rounded bg-[var(--cad-surface-alt)] text-[var(--cad-text)] border border-[var(--cad-border-strong)]"
                       >
                         Inset (I)
                       </button>
@@ -1243,7 +2547,7 @@ export default function App() {
               )}
 
               {workspaceMode === 'sculpt' && (
-                <div className="bg-[#242424] border border-[#3E3E3E] rounded px-2.5 py-1 text-[11px] text-[#E5E5E5]">
+                <div className="bg-[var(--cad-panel)] border border-[var(--cad-border-strong)] rounded px-2.5 py-1 text-[11px] text-[var(--cad-text)]">
                   Sculpt ({sculptBrush}): Drag across the mesh to{' '}
                   {sculptBrush === 'draw'
                     ? 'inflate'
@@ -1255,13 +2559,13 @@ export default function App() {
               )}
 
               {workspaceMode === 'measure' && (
-                <div className="pointer-events-auto flex items-center gap-2 bg-[#242424] border border-[#3E3E3E] rounded px-2.5 py-1 text-[11px] text-[#E5E5E5]">
-                  <span>Tap 2 points to measure distance</span>
+                <div className="pointer-events-auto flex items-center gap-2 bg-[var(--cad-panel)] border border-[var(--cad-border-strong)] rounded px-2.5 py-1 text-[11px] text-[var(--cad-text)]">
+                  <span>Tap 2 points for distance, ΔY &amp; grade slope</span>
                   {measurements.length > 0 && (
                     <button
                       type="button"
                       onClick={() => setMeasurements([])}
-                      className="px-1.5 py-0.5 rounded bg-[#353535] text-[#E5E5E5]"
+                      className="px-1.5 py-0.5 rounded bg-[var(--cad-surface-alt)] text-[var(--cad-text)]"
                     >
                       Clear
                     </button>
@@ -1272,15 +2576,77 @@ export default function App() {
           )}
 
           {toast && (
-            <div className="pointer-events-none fixed top-12 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded bg-[#262626] border border-[#424242] text-xs font-medium text-[#E5E5E5] shadow-xl">
+            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded bg-[var(--cad-panel)] border border-[var(--cad-border-strong)] text-xs font-medium text-[var(--cad-text)] shadow-xl">
               {toast}
             </div>
+          )}
+
+          {workspaceMode !== 'cad2d' && (
+            <BottomDock
+              hudHidden={hudHidden}
+              canUndo={historyIndex > 0}
+              canRedo={historyIndex < history.length - 1}
+              shadingMode={shadingMode}
+              snapEnabled={cadSettings.snapEnabled}
+              orthographic={cadSettings.orthographic}
+              viewportLayout={activeLayoutMode}
+              sunPlaying={sunConfig.playing}
+              sunTimeLabel={formatSolarTime(sunConfig.timeOfDay)}
+              workspaceMode={workspaceMode}
+              transformTool={transformTool}
+              editSubMode={editSubMode}
+              sculptBrush={sculptBrush}
+              draftTool={draftTool}
+              hasSelectedFace={selectedFaceIndex !== null}
+              onToggleHud={() => setHudHidden((v) => !v)}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onChangeShading={setShadingMode}
+              onSelectCameraPreset={(p: CameraPreset) =>
+                viewportRef.current?.setCameraPreset(p)
+              }
+              onToggleSnap={() =>
+                setCadSettings((prev) => ({
+                  ...prev,
+                  snapEnabled: !prev.snapEnabled,
+                }))
+              }
+              onToggleOrtho={() =>
+                setCadSettings((prev) => ({
+                  ...prev,
+                  orthographic: !prev.orthographic,
+                }))
+              }
+              onCycleViewportLayout={handleCycleViewportLayout}
+              onToggleSunPlay={() =>
+                setSunConfig((prev) => ({ ...prev, playing: !prev.playing }))
+              }
+              onSelectTransformTool={(t) => {
+                setWorkspaceMode('object');
+                setTransformTool(t);
+              }}
+              onSelectEditSubMode={(sub) => {
+                setEditSubMode(sub);
+                setSelectedVertexIndex(null);
+                setSelectedFaceIndex(null);
+              }}
+              onSelectSculptBrush={setSculptBrush}
+              onSelectDraftTool={setDraftTool}
+              onExtrudeFace={handleExtrudeFace}
+              onSubdivideSelected={() =>
+                selectedId && handleSubdivideObject(selectedId)
+              }
+              onAddObject={handleAddObject}
+              onOpenInspector={() => setInspectorOpen(true)}
+            />
           )}
         </main>
 
         {!hudHidden && (
           <InspectorDrawer
             open={inspectorOpen}
+            width={inspectorWidth}
+            activeTab={inspectorTab}
             objects={objects}
             layers={layers}
             selectedObject={selectedObject}
@@ -1292,6 +2658,10 @@ export default function App() {
             terrainConfig={terrainConfig}
             sunConfig={sunConfig}
             measurementCount={measurements.length}
+            history={history}
+            historyIndex={historyIndex}
+            onChangeWidth={setInspectorWidth}
+            onChangeTab={setInspectorTab}
             onClose={() => setInspectorOpen(false)}
             onSelectObject={(id) => {
               setSelectedId(id);
@@ -1300,7 +2670,7 @@ export default function App() {
             }}
             onFocusObject={(id) => {
               setSelectedId(id);
-              window.setTimeout(() => viewportRef.current?.focusSelected(), 20);
+              viewportRef.current?.focusSelected(id);
             }}
             onUpdateObject={handleUpdateObject}
             onDuplicateObject={handleDuplicateObject}
@@ -1326,69 +2696,114 @@ export default function App() {
             }
             onDropObjectsToTerrain={handleDropObjectsToTerrain}
             onClearMeasurements={() => setMeasurements([])}
+            onJumpHistory={handleJumpHistory}
             onRunCommand={handleRunCommand}
+            onExportBOQ={() => {
+              exportBOQToCSV(computeProjectBOQ(objects), activeProject.name);
+              showToast('Exported Quantity Takeoff (.csv)');
+            }}
+            onContextMenuObject={(x, y, id) =>
+              setContextMenu({ x, y, objectId: id })
+            }
           />
         )}
       </div>
 
-      <BottomDock
-        hudHidden={hudHidden}
-        canUndo={historyIndex > 0}
-        canRedo={historyIndex < history.length - 1}
-        shadingMode={shadingMode}
-        snapEnabled={cadSettings.snapEnabled}
-        orthographic={cadSettings.orthographic}
-        quadView={cadSettings.quadView}
-        sunPlaying={sunConfig.playing}
-        sunTimeLabel={formatSolarTime(sunConfig.timeOfDay)}
-        workspaceMode={workspaceMode}
-        transformTool={transformTool}
-        editSubMode={editSubMode}
-        sculptBrush={sculptBrush}
-        draftTool={draftTool}
-        hasSelectedFace={selectedFaceIndex !== null}
-        onToggleHud={() => setHudHidden((v) => !v)}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onChangeShading={setShadingMode}
-        onSelectCameraPreset={(p: CameraPreset) =>
-          viewportRef.current?.setCameraPreset(p)
+      {!hudHidden && (
+        <StatusBar
+          workspaceMode={workspaceMode}
+          transformTool={transformTool}
+          selectedObject={selectedObject}
+          cadSettings={cadSettings}
+          stats={stats}
+          onCycleUnits={handleCycleUnits}
+          onToggleSnap={() =>
+            setCadSettings((prev) => ({
+              ...prev,
+              snapEnabled: !prev.snapEnabled,
+            }))
+          }
+          onToggleOsnap={() =>
+            setCadSettings((prev) => ({
+              ...prev,
+              osnapEnabled: !prev.osnapEnabled,
+            }))
+          }
+          onChangePerformanceMode={(mode: PerformanceMode) => {
+            setCadSettings((prev) => ({ ...prev, performanceMode: mode }));
+            showToast(`Graphics Performance: ${mode.toUpperCase()}`);
+          }}
+        />
+      )}
+
+      <ContextMenu
+        menu={contextMenu}
+        targetObject={contextTargetObject}
+        onClose={() => setContextMenu(null)}
+        onFocusObject={(id) => {
+          setSelectedId(id);
+          viewportRef.current?.focusSelected(id);
+        }}
+        onGroundObject={handleGroundObject}
+        onDuplicateObject={handleDuplicateObject}
+        onEnterEditMode={(id) => handleChangeMode('edit', id)}
+        onToggleLock={(id) =>
+          handleUpdateObject(
+            id,
+            (o) => ({ ...o, locked: !o.locked }),
+            'Toggle Lock',
+          )
         }
-        onToggleSnap={() =>
-          setCadSettings((prev) => ({
-            ...prev,
-            snapEnabled: !prev.snapEnabled,
-          }))
+        onToggleVisible={(id) =>
+          handleUpdateObject(
+            id,
+            (o) => ({ ...o, visible: !o.visible }),
+            'Toggle Visibility',
+          )
+        }
+        onDeleteObject={handleDeleteObject}
+        onAddObject={handleAddObject}
+        onSelectCamera={(preset) =>
+          viewportRef.current?.setCameraPreset(preset)
+        }
+        onToggleGrid={() =>
+          setCadSettings((p) => ({ ...p, showGrid: !p.showGrid }))
         }
         onToggleOrtho={() =>
-          setCadSettings((prev) => ({
-            ...prev,
-            orthographic: !prev.orthographic,
-          }))
+          setCadSettings((p) => ({ ...p, orthographic: !p.orthographic }))
         }
-        onToggleQuadView={() =>
-          setCadSettings((prev) => ({ ...prev, quadView: !prev.quadView }))
-        }
-        onToggleSunPlay={() =>
-          setSunConfig((prev) => ({ ...prev, playing: !prev.playing }))
-        }
-        onSelectTransformTool={(t) => {
-          setWorkspaceMode('object');
-          setTransformTool(t);
+      />
+
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        items={commandPaletteItems}
+        onClose={() => setCommandPaletteOpen(false)}
+      />
+
+      <ProjectManagerModal
+        open={projectsModalOpen}
+        folders={workspace.folders}
+        projects={workspace.projects}
+        activeProjectId={workspace.activeProjectId}
+        onSelectProject={(id) => loadProjectIntoEditor(id)}
+        onCreateProject={handleCreateProject}
+        onDuplicateProject={handleDuplicateProject}
+        onRenameProject={handleRenameProject}
+        onDeleteProject={handleDeleteProject}
+        onCreateFolder={handleCreateFolder}
+        onSaveSnapshot={handleSaveSnapshot}
+        onRestoreSnapshot={handleRestoreSnapshot}
+        onClose={() => setProjectsModalOpen(false)}
+      />
+
+      <ShortcutsModal
+        open={shortcutsModalOpen}
+        shortcuts={shortcuts}
+        onUpdateShortcuts={(next) => {
+          setShortcuts(next);
+          saveShortcuts(next);
         }}
-        onSelectEditSubMode={(sub) => {
-          setEditSubMode(sub);
-          setSelectedVertexIndex(null);
-          setSelectedFaceIndex(null);
-        }}
-        onSelectSculptBrush={setSculptBrush}
-        onSelectDraftTool={setDraftTool}
-        onExtrudeFace={handleExtrudeFace}
-        onSubdivideSelected={() =>
-          selectedId && handleSubdivideObject(selectedId)
-        }
-        onAddObject={handleAddObject}
-        onOpenInspector={() => setInspectorOpen(true)}
+        onClose={() => setShortcutsModalOpen(false)}
       />
     </div>
   );

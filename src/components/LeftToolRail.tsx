@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   BoxSelect,
@@ -93,6 +93,18 @@ const INTERIOR_ITEMS: Array<{ kind: ObjectKind; label: string }> = [
   { kind: 'indoor_plant', label: 'Indoor Tree' },
 ];
 
+const CONSTRUCTION_ITEMS: Array<{ kind: ObjectKind; label: string }> = [
+  { kind: 'total_station', label: 'Total Station' },
+  { kind: 'laser_level', label: 'Rotary Laser' },
+  { kind: 'tower_crane', label: 'Tower Crane' },
+  { kind: 'scaffolding', label: 'Scaffold Bay' },
+  { kind: 'rebar_footing', label: 'Rebar Footing' },
+  { kind: 'steel_ibeam', label: 'Steel I-Beam' },
+  { kind: 'mep_duct', label: 'MEP HVAC Duct' },
+  { kind: 'railing', label: 'Guardrail' },
+  { kind: 'studio_light', label: 'Site Floodlight' },
+];
+
 export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   workspaceMode,
   transformTool,
@@ -118,27 +130,49 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   onDeleteFace,
 }) => {
   const [addOpen, setAddOpen] = useState(false);
+  const addWrapperRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!addOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        addWrapperRef.current &&
+        !addWrapperRef.current.contains(e.target as Node)
+      ) {
+        setAddOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAddOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [addOpen]);
 
   return (
-    <aside className="hidden md:flex flex-col items-center py-1.5 px-1 gap-1 bg-[#262626] border border-[#3A3A3A] rounded-md shadow-lg z-20 relative">
+    <aside className="hidden md:flex flex-col items-center py-1.5 px-1 gap-1 bg-[var(--cad-panel)] border border-[var(--cad-border)] rounded-md shadow-lg z-20 relative">
       {/* Add Mesh / Arch Element */}
-      <div className="relative">
+      <div ref={addWrapperRef} className="relative">
         <button
           type="button"
           onClick={() => setAddOpen((v) => !v)}
-          title="Add Architecture, Interior or 3D Mesh"
+          title="Add Architecture, Construction, Interior or 3D Mesh"
           className={`w-9 h-9 rounded flex items-center justify-center transition-colors ${
             addOpen
-              ? 'bg-[#E87D24] text-[#141414]'
-              : 'bg-[#333333] text-[#E87D24] hover:bg-[#3D3D3D]'
+              ? 'bg-[var(--cad-accent)] text-[var(--cad-accent-ink)]'
+              : 'bg-[var(--cad-surface-alt)] text-[var(--cad-accent)] hover:bg-[var(--cad-hover)]'
           }`}
         >
           <Plus className="w-4 h-4" />
         </button>
 
         {addOpen && (
-          <div className="absolute left-11 top-0 w-68 rounded-md bg-[#262626] border border-[#3E3E3E] shadow-2xl p-2.5 z-50 max-h-[75vh] overflow-y-auto">
-            <p className="text-[11px] font-medium text-[#9A9A9A] px-1.5 pb-1">
+          <div className="absolute left-11 top-0 w-72 rounded-md bg-[var(--cad-panel)] border border-[var(--cad-border-strong)] shadow-2xl p-2.5 z-50 max-h-[75vh] overflow-y-auto">
+            <p className="text-[11px] font-medium text-[var(--cad-text-muted)] px-1.5 pb-1">
               Architecture &amp; Engineering
             </p>
             <div className="grid grid-cols-2 gap-1 mb-2.5">
@@ -150,14 +184,34 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                     onAddObject(item.kind);
                     setAddOpen(false);
                   }}
-                  className="text-left px-2 py-1 rounded text-[12px] text-[#E0E0E0] hover:bg-[#353535] transition-colors truncate"
+                  className="text-left px-2 py-1 rounded text-[12px] text-[var(--cad-text)] hover:bg-[var(--cad-hover)] transition-colors truncate"
                 >
                   {item.label}
                 </button>
               ))}
             </div>
-            <div className="border-t border-[#383838] pt-2 mb-2.5">
-              <p className="text-[11px] font-medium text-[#E87D24] px-1.5 pb-1">
+            <div className="border-t border-[var(--cad-border)] pt-2 mb-2.5">
+              <p className="text-[11px] font-medium text-[var(--cad-accent)] px-1.5 pb-1">
+                Construction &amp; Survey Instruments
+              </p>
+              <div className="grid grid-cols-2 gap-1">
+                {CONSTRUCTION_ITEMS.map((item) => (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    onClick={() => {
+                      onAddObject(item.kind);
+                      setAddOpen(false);
+                    }}
+                    className="text-left px-2 py-1 rounded text-[12px] text-[var(--cad-text)] hover:bg-[var(--cad-hover)] transition-colors truncate"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="border-t border-[var(--cad-border)] pt-2 mb-2.5">
+              <p className="text-[11px] font-medium text-[var(--cad-text-muted)] px-1.5 pb-1">
                 Interior Design &amp; Lighting
               </p>
               <div className="grid grid-cols-2 gap-1">
@@ -169,15 +223,15 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                       onAddObject(item.kind);
                       setAddOpen(false);
                     }}
-                    className="text-left px-2 py-1 rounded text-[12px] text-[#E0E0E0] hover:bg-[#353535] transition-colors truncate"
+                    className="text-left px-2 py-1 rounded text-[12px] text-[var(--cad-text)] hover:bg-[var(--cad-hover)] transition-colors truncate"
                   >
                     {item.label}
                   </button>
                 ))}
               </div>
             </div>
-            <div className="border-t border-[#383838] pt-2">
-              <p className="text-[11px] font-medium text-[#9A9A9A] px-1.5 pb-1">
+            <div className="border-t border-[var(--cad-border)] pt-2">
+              <p className="text-[11px] font-medium text-[var(--cad-text-muted)] px-1.5 pb-1">
                 3D Primitives
               </p>
               <div className="grid grid-cols-2 gap-1">
@@ -189,7 +243,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
                       onAddObject(item.kind);
                       setAddOpen(false);
                     }}
-                    className="text-left px-2 py-1 rounded text-[12px] text-[#E0E0E0] hover:bg-[#353535] transition-colors truncate"
+                    className="text-left px-2 py-1 rounded text-[12px] text-[var(--cad-text)] hover:bg-[var(--cad-hover)] transition-colors truncate"
                   >
                     {item.label}
                   </button>
@@ -200,7 +254,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         )}
       </div>
 
-      <div className="w-5 h-px bg-[#383838] my-0.5" />
+      <div className="w-5 h-px bg-[var(--cad-border)] my-0.5" />
 
       {workspaceMode === 'object' && (
         <>
@@ -251,7 +305,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
             onClick={() => onSelectEditSubMode('face')}
             icon={<BoxSelect className="w-4 h-4" />}
           />
-          <div className="w-5 h-px bg-[#383838] my-0.5" />
+          <div className="w-5 h-px bg-[var(--cad-border)] my-0.5" />
           {editSubMode === 'face' && (
             <>
               <ToolBtn
@@ -318,7 +372,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
             onClick={() => onSelectSculptBrush('grab')}
             icon={<Hand className="w-4 h-4" />}
           />
-          <div className="w-5 h-px bg-[#383838] my-0.5" />
+          <div className="w-5 h-px bg-[var(--cad-border)] my-0.5" />
           <ToolBtn
             active={false}
             label="Subdivide for Higher Sculpt Detail"
@@ -371,7 +425,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
 
       {hasSelection && workspaceMode === 'object' && (
         <>
-          <div className="w-5 h-px bg-[#383838] my-0.5" />
+          <div className="w-5 h-px bg-[var(--cad-border)] my-0.5" />
           <ToolBtn
             active={false}
             label="Snap Base to Floor (Y=0)"
@@ -417,10 +471,10 @@ function ToolBtn({
       onClick={onClick}
       className={`w-9 h-9 rounded flex items-center justify-center transition-colors ${
         disabled
-          ? 'text-[#525252] cursor-not-allowed'
+          ? 'text-[var(--cad-text-dim)] opacity-40 cursor-not-allowed'
           : active
-            ? 'bg-[#E87D24] text-[#141414]'
-            : 'text-[#C4C4C4] hover:text-[#FFFFFF] hover:bg-[#353535]'
+            ? 'bg-[var(--cad-accent)] text-[var(--cad-accent-ink)]'
+            : 'text-[var(--cad-text-muted)] hover:text-[var(--cad-text)] hover:bg-[var(--cad-hover)]'
       }`}
     >
       {icon}
