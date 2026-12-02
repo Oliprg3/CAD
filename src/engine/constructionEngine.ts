@@ -186,6 +186,43 @@ export function resolveObjectBoundsLocal(obj: SceneObjectData): {
       d = 0.95;
       h = p.height ?? 1.85;
       break;
+    case 'road_segment':
+      w = p.width ?? 14.0;
+      d = p.depth ?? 6.2;
+      h = 0.12;
+      break;
+    case 'road_intersection':
+      w = p.width ?? 6.8;
+      d = p.depth ?? 6.8;
+      h = 0.12;
+      break;
+    case 'tree': {
+      const r = p.radius ?? 1.7;
+      w = r * 2;
+      d = r * 2;
+      h = p.height ?? 5.4;
+      break;
+    }
+    case 'person':
+      w = 0.55;
+      d = 0.4;
+      h = p.height ?? 1.75;
+      break;
+    case 'car':
+      w = p.width ?? 4.4;
+      d = p.depth ?? 1.88;
+      h = p.height ?? 1.48;
+      break;
+    case 'street_lamp':
+      w = 1.25;
+      d = 0.45;
+      h = p.height ?? 4.8;
+      break;
+    case 'park_bench':
+      w = p.width ?? 1.85;
+      d = p.depth ?? 0.65;
+      h = p.height ?? 0.82;
+      break;
     case 'extruded_cad': {
       const pts = obj.cadPoints || [];
       if (pts.length >= 2) {
@@ -258,11 +295,18 @@ export function classifyDiscipline(obj: SceneObjectData): BimDiscipline {
     case 'laser_level':
     case 'tower_crane':
     case 'scaffolding':
+    case 'road_segment':
+    case 'road_intersection':
+    case 'tree':
+    case 'person':
+    case 'car':
+    case 'park_bench':
       return 'Site & Survey';
     case 'mep_duct':
     case 'pendant_light':
     case 'floor_lamp':
     case 'studio_light':
+    case 'street_lamp':
       return 'MEP & Lighting';
     case 'sofa':
     case 'dining_table':

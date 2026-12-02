@@ -105,6 +105,16 @@ const CONSTRUCTION_ITEMS: Array<{ kind: ObjectKind; label: string }> = [
   { kind: 'studio_light', label: 'Site Floodlight' },
 ];
 
+const SITE_ITEMS: Array<{ kind: ObjectKind; label: string }> = [
+  { kind: 'road_segment', label: 'Asphalt Road' },
+  { kind: 'road_intersection', label: 'Crosswalk Junction' },
+  { kind: 'tree', label: 'Landscape Tree' },
+  { kind: 'person', label: 'Scale Person' },
+  { kind: 'car', label: 'Urban Sedan EV' },
+  { kind: 'street_lamp', label: 'Street Lamp' },
+  { kind: 'park_bench', label: 'Plaza Bench' },
+];
+
 export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   workspaceMode,
   transformTool,
@@ -196,6 +206,26 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
               </p>
               <div className="grid grid-cols-2 gap-1">
                 {CONSTRUCTION_ITEMS.map((item) => (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    onClick={() => {
+                      onAddObject(item.kind);
+                      setAddOpen(false);
+                    }}
+                    className="text-left px-2 py-1 rounded text-[12px] text-[var(--cad-text)] hover:bg-[var(--cad-hover)] transition-colors truncate"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="border-t border-[var(--cad-border)] pt-2 mb-2.5">
+              <p className="text-[11px] font-medium text-[var(--cad-text-muted)] px-1.5 pb-1">
+                Site, Roads, People &amp; Landscape
+              </p>
+              <div className="grid grid-cols-2 gap-1">
+                {SITE_ITEMS.map((item) => (
                   <button
                     key={item.kind}
                     type="button"

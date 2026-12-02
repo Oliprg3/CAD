@@ -640,9 +640,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                               const isInt = k === 'steps' || k === 'teeth';
                               const minVal =
                                 k === 'steps'
-                                  ? selectedObject.kind === 'scaffolding'
-                                    ? 1
-                                    : 3
+                                  ? selectedObject.kind === 'road_segment'
+                                    ? 0
+                                    : selectedObject.kind === 'scaffolding'
+                                      ? 1
+                                      : 3
                                   : k === 'teeth'
                                     ? 6
                                     : 0.05;
@@ -1090,10 +1092,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         label: 'Morning',
                         patch: {
                           timeOfDay: 8.2,
-                          sunIntensity: 1.1,
-                          ambientIntensity: 0.95,
-                          exposure: 1.08,
-                          interiorLightIntensity: 0.7,
+                          sunIntensity: 1.15,
+                          ambientIntensity: 1.0,
+                          exposure: 1.04,
+                          interiorLightIntensity: 0.75,
                           skyAtmosphere: true,
                         },
                       },
@@ -1101,21 +1103,21 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         label: 'Noon',
                         patch: {
                           timeOfDay: 12.8,
-                          sunIntensity: 1.25,
+                          sunIntensity: 1.2,
                           ambientIntensity: 1.0,
-                          exposure: 1.05,
-                          interiorLightIntensity: 0.4,
+                          exposure: 1.0,
+                          interiorLightIntensity: 0.35,
                           skyAtmosphere: true,
                         },
                       },
                       {
                         label: 'Golden',
                         patch: {
-                          timeOfDay: 17.6,
+                          timeOfDay: 17.8,
                           sunIntensity: 1.35,
-                          ambientIntensity: 0.85,
-                          exposure: 1.15,
-                          interiorLightIntensity: 1.3,
+                          ambientIntensity: 0.9,
+                          exposure: 1.1,
+                          interiorLightIntensity: 1.35,
                           skyAtmosphere: true,
                         },
                       },
@@ -1123,10 +1125,10 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                         label: 'Night',
                         patch: {
                           timeOfDay: 20.8,
-                          sunIntensity: 0.25,
-                          ambientIntensity: 0.45,
-                          exposure: 1.22,
-                          interiorLightIntensity: 2.1,
+                          sunIntensity: 0.65,
+                          ambientIntensity: 0.65,
+                          exposure: 1.12,
+                          interiorLightIntensity: 2.2,
                           skyAtmosphere: true,
                         },
                       },
@@ -1136,7 +1138,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                           timeOfDay: 10.5,
                           sunIntensity: 1.0,
                           ambientIntensity: 1.15,
-                          exposure: 1.08,
+                          exposure: 1.06,
                           interiorLightIntensity: 1.0,
                           skyAtmosphere: false,
                         },
@@ -1337,7 +1339,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       label="Flat Site Pad (m)"
                       value={terrainConfig.padRadius}
                       min={0}
-                      max={20}
+                      max={30}
                       step={0.5}
                       onChange={(v) => onUpdateTerrainConfig({ padRadius: v })}
                     />

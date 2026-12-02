@@ -71,6 +71,7 @@ const ASSET_CATALOG: Array<{
   label: string;
   category:
     | 'Architecture'
+    | 'Site & Urban'
     | 'Construction'
     | 'Interior'
     | 'Engineering'
@@ -85,6 +86,13 @@ const ASSET_CATALOG: Array<{
   { kind: 'spiral_stair', label: 'Spiral Stair', category: 'Architecture' },
   { kind: 'pavilion_roof', label: 'Flat Canopy', category: 'Architecture' },
   { kind: 'gable_roof', label: 'Gable Roof', category: 'Architecture' },
+  { kind: 'road_segment', label: 'Asphalt Road', category: 'Site & Urban' },
+  { kind: 'road_intersection', label: 'Crosswalk Junction', category: 'Site & Urban' },
+  { kind: 'tree', label: 'Landscape Tree', category: 'Site & Urban' },
+  { kind: 'person', label: 'Scale Person', category: 'Site & Urban' },
+  { kind: 'car', label: 'Urban Sedan EV', category: 'Site & Urban' },
+  { kind: 'street_lamp', label: 'Street Lamp', category: 'Site & Urban' },
+  { kind: 'park_bench', label: 'Plaza Bench', category: 'Site & Urban' },
   { kind: 'total_station', label: 'Total Station', category: 'Construction' },
   { kind: 'laser_level', label: 'Rotary Laser Level', category: 'Construction' },
   { kind: 'tower_crane', label: 'Tower Crane', category: 'Construction' },
@@ -257,6 +265,7 @@ export const LeftDockPanel: React.FC<LeftDockPanelProps> = ({
               {[
                 'All',
                 'Architecture',
+                'Site & Urban',
                 'Construction',
                 'Interior',
                 'Engineering',

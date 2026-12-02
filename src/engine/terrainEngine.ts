@@ -91,11 +91,12 @@ export function buildTerrainGroup(
   const posAttr = geo.getAttribute('position');
   const colors = new Float32Array(posAttr.count * 3);
 
-  const cLow = new THREE.Color(0x4a483c);
-  const cPad = new THREE.Color(0x4c4e46);
-  const cMid = new THREE.Color(0x5e6450);
-  const cRock = new THREE.Color(0x736f68);
-  const cPeak = new THREE.Color(0x98948b);
+  const cLow = new THREE.Color(0x3a642b);
+  const cPad = new THREE.Color(0x4f7d3a);
+  const cMid = new THREE.Color(0x4c7c37);
+  const cGrassBright = new THREE.Color(0x639445);
+  const cRock = new THREE.Color(0x6e8550);
+  const cPeak = new THREE.Color(0x888e76);
   const tmpColor = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
@@ -104,28 +105,29 @@ export function buildTerrainGroup(
     const y = getTerrainHeightAt(x, z, cfg);
     posAttr.setY(i, y);
 
+    const grassPatch = valueNoise2D(x * 0.24, z * 0.24, cfg.seed + 13);
     const dist = Math.hypot(x, z);
-    if (dist < cfg.padRadius + 0.8) {
-      tmpColor.copy(cPad);
-    } else if (y < -0.3) {
-      tmpColor.copy(cLow);
-    } else if (y < cfg.amplitude * 0.35) {
+    if (dist < cfg.padRadius + 0.9) {
+      tmpColor.copy(cPad).lerp(cGrassBright, grassPatch * 0.24);
+    } else if (y < -0.25) {
+      tmpColor.copy(cLow).lerp(cMid, grassPatch * 0.35);
+    } else if (y < cfg.amplitude * 0.38) {
       const t = THREE.MathUtils.clamp(
-        (y + 0.3) / (cfg.amplitude * 0.35 + 0.3),
+        (y + 0.25) / (cfg.amplitude * 0.38 + 0.25),
         0,
         1,
       );
-      tmpColor.copy(cLow).lerp(cMid, t);
-    } else if (y < cfg.amplitude * 0.72) {
+      tmpColor.copy(cLow).lerp(cMid, t).lerp(cGrassBright, grassPatch * 0.32);
+    } else if (y < cfg.amplitude * 0.74) {
       const t = THREE.MathUtils.clamp(
-        (y - cfg.amplitude * 0.35) / (cfg.amplitude * 0.37 + 0.01),
+        (y - cfg.amplitude * 0.38) / (cfg.amplitude * 0.36 + 0.01),
         0,
         1,
       );
-      tmpColor.copy(cMid).lerp(cRock, t);
+      tmpColor.copy(cMid).lerp(cGrassBright, 0.35 * grassPatch).lerp(cRock, t);
     } else {
       const t = THREE.MathUtils.clamp(
-        (y - cfg.amplitude * 0.72) / (cfg.amplitude * 0.35 + 0.01),
+        (y - cfg.amplitude * 0.74) / (cfg.amplitude * 0.32 + 0.01),
         0,
         1,
       );
@@ -142,8 +144,8 @@ export function buildTerrainGroup(
 
   const terrainMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.92,
-    metalness: 0.02,
+    roughness: 0.94,
+    metalness: 0.01,
     clippingPlanes,
     side: clippingPlanes.length > 0 ? THREE.DoubleSide : THREE.FrontSide,
   });
@@ -175,7 +177,7 @@ export function buildTerrainGroup(
            float elev = vWorldElev / interval;
            float lineDist = abs(fract(elev - 0.5) - 0.5) / max(0.0001, fwidth(elev));
            float contour = 1.0 - smoothstep(0.0, 1.35, lineDist);
-           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.92, 0.55, 0.18), contour * 0.42);`,
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.22, 0.42, 0.16), contour * 0.28);`,
         );
     };
   }
@@ -187,16 +189,17 @@ export function buildTerrainGroup(
 
   let waterMesh: THREE.Mesh | null = null;
   if (cfg.waterEnabled) {
-    const wSegs = isSoftwareGl ? 24 : 44;
+    const wSegs = isSoftwareGl ? 22 : 40;
     const wGeo = new THREE.PlaneGeometry(size, size, wSegs, wSegs);
     wGeo.rotateX(-Math.PI / 2);
     const wMat = new THREE.MeshPhysicalMaterial({
-      color: 0x3b4d4f,
-      roughness: 0.12,
-      metalness: 0.15,
+      color: 0x265c78,
+      roughness: 0.08,
+      metalness: 0.12,
       transparent: true,
-      opacity: 0.72,
-      clearcoat: 0.85,
+      opacity: 0.78,
+      clearcoat: 0.92,
+      clearcoatRoughness: 0.08,
       depthWrite: false,
       clippingPlanes,
     });
@@ -211,38 +214,69 @@ export function buildTerrainGroup(
 }
 
 /**
- * Updates subtle vertex wave ripples on the water plane during simulation playback.
+ * Updates subtle vertex wave ripples on the water plane using fast analytic normals
+ * (avoids expensive per-frame geometry.computeVertexNormals() triangle averaging).
  */
 export function updateWaterWaves(waterMesh: THREE.Mesh, elapsed: number) {
   const posAttr = waterMesh.geometry.getAttribute('position');
+  const normAttr = waterMesh.geometry.getAttribute('normal');
   if (!posAttr) return;
+  const kx = 0.45;
+  const kz = 0.38;
+  const ax = 0.045;
+  const az = 0.035;
+  const phaseX = elapsed * 1.9;
+  const phaseZ = -elapsed * 1.4;
+
   for (let i = 0; i < posAttr.count; i++) {
     const x = posAttr.getX(i);
     const z = posAttr.getZ(i);
-    const wave =
-      Math.sin(x * 0.45 + elapsed * 1.9) * 0.045 +
-      Math.cos(z * 0.38 - elapsed * 1.4) * 0.035;
+    const argX = x * kx + phaseX;
+    const argZ = z * kz + phaseZ;
+    const wave = Math.sin(argX) * ax + Math.cos(argZ) * az;
     posAttr.setY(i, wave);
+
+    if (normAttr) {
+      const dhdx = Math.cos(argX) * ax * kx;
+      const dhdz = -Math.sin(argZ) * az * kz;
+      const invLen = 1 / Math.hypot(-dhdx, 1, -dhdz);
+      normAttr.setXYZ(i, -dhdx * invLen, invLen, -dhdz * invLen);
+    }
   }
   posAttr.needsUpdate = true;
-  waterMesh.geometry.computeVertexNormals();
+  if (normAttr) {
+    normAttr.needsUpdate = true;
+  } else {
+    waterMesh.geometry.computeVertexNormals();
+  }
 }
 
 export interface SolarComputedState {
+  /** Active directional light position (sun by day/twilight, elevated moon arc at night). */
   position: THREE.Vector3;
+  /** True solar sphere position along heliodon path (for visible sun orb). */
+  sunPosition: THREE.Vector3;
+  /** True solar unit direction (allowed below horizon for twilight sky gradient). */
   sunDirection: THREE.Vector3;
   sunColor: THREE.Color;
   sunIntensity: number;
   skyColor: THREE.Color;
   groundBounceColor: THREE.Color;
   hemiIntensity: number;
+  rimColor: THREE.Color;
+  rimIntensity: number;
   backgroundColor: THREE.Color;
   zenithColor: THREE.Color;
   horizonColor: THREE.Color;
+  groundSkyColor: THREE.Color;
+  fogDensity: number;
+  envScale: number;
   altitudeDeg: number;
   azimuthDeg: number;
   dayFactor: number;
   twilightFactor: number;
+  nightFactor: number;
+  goldenFactor: number;
 }
 
 export function computeSolarPositionAtHour(
@@ -250,7 +284,8 @@ export function computeSolarPositionAtHour(
   latitude: number,
   dayOfYear: number,
   northOffsetDeg: number,
-  radius = 34,
+  radius = 44,
+  clampMinAltitudeDeg: number | null = null,
 ): { position: THREE.Vector3; altitudeDeg: number; azimuthDeg: number } {
   const hourAngleDeg = (hour - 12) * 15;
   const declinationDeg =
@@ -273,12 +308,15 @@ export function computeSolarPositionAtHour(
   if (hourAngleDeg > 0) azRad = Math.PI * 2 - azRad;
 
   const finalAzRad = azRad + THREE.MathUtils.degToRad(northOffsetDeg);
-  const clampedAltRad = Math.max(THREE.MathUtils.degToRad(2.5), altRad);
+  const effectiveAltRad =
+    clampMinAltitudeDeg === null
+      ? altRad
+      : Math.max(THREE.MathUtils.degToRad(clampMinAltitudeDeg), altRad);
 
   const position = new THREE.Vector3(
-    Math.cos(clampedAltRad) * Math.sin(finalAzRad) * radius,
-    Math.sin(clampedAltRad) * radius,
-    Math.cos(clampedAltRad) * Math.cos(finalAzRad) * radius,
+    Math.cos(effectiveAltRad) * Math.sin(finalAzRad) * radius,
+    Math.sin(effectiveAltRad) * radius,
+    Math.cos(effectiveAltRad) * Math.cos(finalAzRad) * radius,
   );
 
   return {
@@ -289,103 +327,173 @@ export function computeSolarPositionAtHour(
 }
 
 /**
- * Computes physically grounded solar position, color temperature, and sky/fog atmosphere
- * from Time of Day, Latitude, Day of Year, North Orientation, and Lighting Multipliers.
+ * Computes physically grounded solar position, atmospheric blue sky gradient,
+ * golden-hour scattering, nocturnal moonlight rig, and dynamic fill/IBL parameters.
  */
 export function computeSolarState(cfg: SunSimulationConfig): SolarComputedState {
-  const { position, altitudeDeg, azimuthDeg } = computeSolarPositionAtHour(
+  const trueSolar = computeSolarPositionAtHour(
     cfg.timeOfDay,
     cfg.latitude,
     cfg.dayOfYear,
     cfg.northOffsetDeg,
-    34,
+    44,
+    null,
   );
 
-  const sunDirection = position.clone().normalize();
-  const dayFactor = THREE.MathUtils.clamp((altitudeDeg - 1) / 42, 0, 1);
-  const twilightFactor = THREE.MathUtils.clamp((altitudeDeg + 7) / 15, 0, 1);
+  const altitudeDeg = trueSolar.altitudeDeg;
+  const azimuthDeg = trueSolar.azimuthDeg;
+  const sunPosition = trueSolar.position;
+  const sunDirection = sunPosition.clone().normalize();
 
-  const sunColor = new THREE.Color(0xff8a3c).lerp(
-    new THREE.Color(0xfff5e6),
-    dayFactor,
+  // Smooth atmospheric curves
+  const dayFactor = THREE.MathUtils.smoothstep(altitudeDeg, 0, 38);
+  const twilightFactor = THREE.MathUtils.smoothstep(altitudeDeg, -8, 9);
+  const nightFactor = THREE.MathUtils.smoothstep(-altitudeDeg, 1, 9);
+  const goldenFactor = Math.sin(
+    THREE.MathUtils.clamp((altitudeDeg + 4) / 26, 0, 1) * Math.PI,
+  ) * (1 - dayFactor * 0.72);
+
+  // Active directional light: follows sun above horizon, smoothly transitions to elevated cool moon at night
+  const azRad = THREE.MathUtils.degToRad(azimuthDeg);
+  const moonAz = azRad + Math.PI * 0.75;
+  const moonAlt = THREE.MathUtils.degToRad(32);
+  const moonPosition = new THREE.Vector3(
+    Math.cos(moonAlt) * Math.sin(moonAz) * 44,
+    Math.sin(moonAlt) * 44,
+    Math.cos(moonAlt) * Math.cos(moonAz) * 44,
   );
-  const sunIntensity =
-    THREE.MathUtils.lerp(0.28, 2.35, dayFactor) *
-    twilightFactor *
-    cfg.sunIntensity;
+  const clampedDayLight = computeSolarPositionAtHour(
+    cfg.timeOfDay,
+    cfg.latitude,
+    cfg.dayOfYear,
+    cfg.northOffsetDeg,
+    44,
+    3.5,
+  ).position;
 
-  const nightBg = new THREE.Color(0x141416);
-  const duskBg = new THREE.Color(0x2d241f);
-  const dayBg = new THREE.Color(0x28292b);
-  const backgroundColor = cfg.skyAtmosphere
-    ? nightBg
-        .clone()
-        .lerp(duskBg, twilightFactor)
-        .lerp(dayBg, dayFactor * 0.85)
-    : new THREE.Color(0x1d1d1d);
+  const position = clampedDayLight.clone().lerp(moonPosition, nightFactor);
 
-  const nightZenith = new THREE.Color(0x111114);
-  const duskZenith = new THREE.Color(0x242020);
-  const dayZenith = new THREE.Color(0x3a3b3e);
+  // Solar / Lunar key color & intensity
+  const lowSunColor = new THREE.Color(0xff7e38);
+  const warmMidSun = new THREE.Color(0xffe7c2);
+  const noonSun = new THREE.Color(0xfff9f0);
+  const moonColor = new THREE.Color(0x9bc0f0);
+
+  const solarColor = lowSunColor
+    .clone()
+    .lerp(warmMidSun, THREE.MathUtils.smoothstep(altitudeDeg, 2, 16))
+    .lerp(noonSun, dayFactor);
+  const sunColor = solarColor.lerp(moonColor, nightFactor);
+
+  const solarDiskGain =
+    THREE.MathUtils.lerp(0.85, 2.55, dayFactor) *
+    THREE.MathUtils.smoothstep(altitudeDeg, -4, 6);
+  const moonGain = 0.52 * nightFactor;
+  const sunIntensity = (solarDiskGain + moonGain) * cfg.sunIntensity;
+
+  // Natural atmospheric sky gradient (blue sky day -> golden twilight -> deep starry night)
+  const nightZenith = new THREE.Color(0x070d1c);
+  const duskZenith = new THREE.Color(0x284573);
+  const dayZenith = new THREE.Color(0x2262bd);
   const zenithColor = nightZenith
     .clone()
     .lerp(duskZenith, twilightFactor)
     .lerp(dayZenith, dayFactor);
 
-  const nightHorizon = new THREE.Color(0x181719);
-  const duskHorizon = new THREE.Color(0x634532);
-  const dayHorizon = new THREE.Color(0x52504c);
+  const nightHorizon = new THREE.Color(0x132038);
+  const duskHorizon = new THREE.Color(0xe5874a);
+  const dayHorizon = new THREE.Color(0xa6d2f5);
   const horizonColor = nightHorizon
     .clone()
-    .lerp(duskHorizon, twilightFactor)
+    .lerp(duskHorizon, twilightFactor * (1 - dayFactor * 0.78))
     .lerp(dayHorizon, dayFactor);
 
+  const groundSkyColor = new THREE.Color(0x0b1019)
+    .lerp(new THREE.Color(0x3b3530), twilightFactor)
+    .lerp(new THREE.Color(0x526370), dayFactor);
+
+  const backgroundColor = cfg.skyAtmosphere
+    ? horizonColor.clone().lerp(zenithColor, 0.35)
+    : new THREE.Color(0x1d1d1d);
+
+  // Hemisphere sky & terrain bounce lighting
   const skyColor = cfg.skyAtmosphere
-    ? new THREE.Color(0x4b4744).lerp(new THREE.Color(0xdad6ce), dayFactor)
+    ? new THREE.Color(0x2a3e63)
+        .lerp(new THREE.Color(0xffc99e), goldenFactor * 0.65)
+        .lerp(new THREE.Color(0xb8dcff), dayFactor)
     : new THREE.Color(0xc8c8c8);
 
-  const groundBounceColor = new THREE.Color(0x201e1c).lerp(
-    new THREE.Color(0x48443d),
-    dayFactor,
-  );
+  const groundBounceColor = new THREE.Color(0x171b24)
+    .lerp(new THREE.Color(0x45392f), twilightFactor)
+    .lerp(new THREE.Color(0x635b4d), dayFactor);
 
   const hemiIntensity =
-    THREE.MathUtils.lerp(0.25, 0.85, dayFactor) * cfg.ambientIntensity;
+    THREE.MathUtils.lerp(0.24, 0.92, dayFactor) * cfg.ambientIntensity;
+
+  // Dynamic architectural sky counter-fill (prevents crushed shadow faces by day, cools down at night)
+  const rimColor = cfg.skyAtmosphere
+    ? new THREE.Color(0x3a527a)
+        .lerp(new THREE.Color(0xa4c8ee), dayFactor)
+    : new THREE.Color(0xd4d0c8);
+  const rimIntensity =
+    (cfg.skyAtmosphere
+      ? THREE.MathUtils.lerp(0.16, 0.52, dayFactor)
+      : 0.45) * cfg.ambientIntensity;
+
+  // Realistic fog & IBL scaling (so nocturnal interiors glow warmly instead of washed out by bright IBL)
+  const fogDensity = cfg.skyAtmosphere
+    ? THREE.MathUtils.lerp(0.0034, 0.0016, dayFactor)
+    : 0.002;
+  const envScale = cfg.skyAtmosphere
+    ? THREE.MathUtils.lerp(0.16, 1.0, Math.max(dayFactor, twilightFactor * 0.42))
+    : 1.0;
 
   return {
     position,
+    sunPosition,
     sunDirection,
     sunColor,
     sunIntensity,
     skyColor,
     groundBounceColor,
     hemiIntensity,
+    rimColor,
+    rimIntensity,
     backgroundColor,
     zenithColor,
     horizonColor,
+    groundSkyColor,
+    fogDensity,
+    envScale,
     altitudeDeg,
     azimuthDeg,
     dayFactor,
     twilightFactor,
+    nightFactor,
+    goldenFactor,
   };
 }
 
 /**
- * Lightweight procedural atmospheric sky dome shader with warm horizon haze
- * and solar disc glow (zero external HDRI dependencies, zero blue tint).
+ * Physically inspired procedural sky dome shader featuring Rayleigh blue sky,
+ * golden-hour horizon scattering, blazing solar disc + Mie aureole, wispy clouds, and night stars.
  */
 export function createSkyDomeMesh(): THREE.Mesh {
-  const geo = new THREE.SphereGeometry(155, 28, 18);
+  const geo = new THREE.SphereGeometry(170, 32, 20);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
     uniforms: {
-      uZenithColor: { value: new THREE.Color(0x36373a) },
-      uHorizonColor: { value: new THREE.Color(0x54504a) },
-      uGroundColor: { value: new THREE.Color(0x1b1b1c) },
+      uZenithColor: { value: new THREE.Color(0x2262bd) },
+      uHorizonColor: { value: new THREE.Color(0xa6d2f5) },
+      uGroundColor: { value: new THREE.Color(0x526370) },
       uSunDir: { value: new THREE.Vector3(0.4, 0.7, 0.5).normalize() },
-      uSunColor: { value: new THREE.Color(0xffdfa8) },
-      uSunGlow: { value: 0.65 },
+      uSunColor: { value: new THREE.Color(0xfff5e0) },
+      uSunGlow: { value: 1.0 },
+      uDayFactor: { value: 0.85 },
+      uNightFactor: { value: 0.0 },
+      uGoldenFactor: { value: 0.15 },
+      uCloudDrift: { value: 0.0 },
     },
     vertexShader: `
       varying vec3 vWorldDir;
@@ -402,18 +510,79 @@ export function createSkyDomeMesh(): THREE.Mesh {
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
       uniform float uSunGlow;
+      uniform float uDayFactor;
+      uniform float uNightFactor;
+      uniform float uGoldenFactor;
+      uniform float uCloudDrift;
       varying vec3 vWorldDir;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float cloudFbm(vec2 p) {
+        float v = 0.0;
+        v += 0.58 * noise2(p);
+        v += 0.28 * noise2(p * 2.13 + vec2(4.2, 1.7));
+        v += 0.14 * noise2(p * 4.37 - vec2(2.1, 6.3));
+        return v;
+      }
 
       void main() {
         vec3 dir = normalize(vWorldDir);
+        vec3 sDir = normalize(uSunDir);
         float h = dir.y;
-        vec3 col = h >= 0.0
-          ? mix(uHorizonColor, uZenithColor, pow(clamp(h, 0.0, 1.0), 0.55))
-          : mix(uHorizonColor, uGroundColor, pow(clamp(-h * 2.5, 0.0, 1.0), 0.7));
 
-        float sunAmt = max(dot(dir, normalize(uSunDir)), 0.0);
-        col += uSunColor * pow(sunAmt, 14.0) * 0.32 * uSunGlow;
-        col += uSunColor * pow(sunAmt, 180.0) * 0.75 * uSunGlow;
+        vec3 col = h >= 0.0
+          ? mix(uHorizonColor, uZenithColor, pow(clamp(h, 0.0, 1.0), 0.52))
+          : mix(uHorizonColor, uGroundColor, pow(clamp(-h * 2.2, 0.0, 1.0), 0.65));
+
+        float sunDot = max(dot(dir, sDir), 0.0);
+        float horizonBand = exp(-abs(h) * 6.5);
+
+        // Forward Mie horizon scatter & golden-hour solar blush
+        vec3 scatterTint = mix(uSunColor, vec3(1.0, 0.55, 0.24), uGoldenFactor * 0.72);
+        col += scatterTint * pow(sunDot, 4.0) * (0.20 + 0.34 * horizonBand) * uSunGlow;
+        col += uSunColor * pow(sunDot, 28.0) * 0.42 * uSunGlow;
+
+        // Soft wispy architectural clouds above horizon
+        if (h > 0.025) {
+          vec2 cloudUv = dir.xz / (h + 0.18) * 1.45 + vec2(uCloudDrift, uCloudDrift * 0.35);
+          float cMask = cloudFbm(cloudUv);
+          float cloudDensity = smoothstep(0.52, 0.84, cMask) * smoothstep(0.025, 0.22, h);
+          vec3 cloudLit = mix(vec3(0.95, 0.97, 1.0), uSunColor * 1.08, 0.22 + 0.45 * pow(sunDot, 5.0));
+          cloudLit *= mix(0.22, 1.0, clamp(uDayFactor + uGoldenFactor * 0.55, 0.0, 1.0));
+          col = mix(col, cloudLit, cloudDensity * 0.56 * (1.0 - uNightFactor * 0.85));
+        }
+
+        // Crisp blazing solar disc + tight aureole above horizon
+        float aboveHorizon = smoothstep(-0.02, 0.03, h);
+        float disc = smoothstep(0.99935, 0.99982, sunDot);
+        col += uSunColor * (pow(sunDot, 220.0) * 1.15 + disc * 3.2) * uSunGlow * aboveHorizon;
+
+        // Subtle crisp stars on clear night sky
+        if (uNightFactor > 0.05 && h > 0.06) {
+          vec2 starGrid = floor(dir.xz / (h + 0.35) * 145.0);
+          float starSeed = hash21(starGrid);
+          if (starSeed > 0.992) {
+            float twinkle = 0.55 + 0.45 * fract(starSeed * 91.7);
+            col += vec3(0.82, 0.90, 1.0) * twinkle * uNightFactor * smoothstep(0.06, 0.35, h) * 0.85;
+          }
+        }
+
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -427,15 +596,21 @@ export function updateSkyDome(
   skyMesh: THREE.Mesh,
   solar: SolarComputedState,
   visible: boolean,
+  cloudDrift = 0,
 ) {
   skyMesh.visible = visible;
   if (!visible) return;
   const mat = skyMesh.material as THREE.ShaderMaterial;
   mat.uniforms.uZenithColor.value.copy(solar.zenithColor);
   mat.uniforms.uHorizonColor.value.copy(solar.horizonColor);
+  mat.uniforms.uGroundColor.value.copy(solar.groundSkyColor);
   mat.uniforms.uSunDir.value.copy(solar.sunDirection);
   mat.uniforms.uSunColor.value.copy(solar.sunColor);
   mat.uniforms.uSunGlow.value = solar.twilightFactor;
+  mat.uniforms.uDayFactor.value = solar.dayFactor;
+  mat.uniforms.uNightFactor.value = solar.nightFactor;
+  mat.uniforms.uGoldenFactor.value = solar.goldenFactor;
+  mat.uniforms.uCloudDrift.value = cloudDrift;
 }
 
 export interface SunGizmoRefs {
@@ -449,50 +624,37 @@ export interface SunGizmoRefs {
 }
 
 /**
- * Creates a visible 3D Sun Orb mesh, corona halo, directional ray guide,
- * and daily solar trajectory arc in the viewport.
+ * Creates a clean architectural heliodon gizmo: glowing solar orb + soft corona halo,
+ * subtle dashed ray guide, and daily solar trajectory arc.
  */
 export function createSunGizmoGroup(): SunGizmoRefs {
   const group = new THREE.Group();
   const orbGroup = new THREE.Group();
 
-  const orbCoreMat = new THREE.MeshBasicMaterial({ color: 0xffe4a8 });
+  const orbCoreMat = new THREE.MeshBasicMaterial({ color: 0xfff3cf });
   const orbCore = new THREE.Mesh(
-    new THREE.SphereGeometry(1.15, 20, 14),
+    new THREE.SphereGeometry(1.05, 20, 14),
     orbCoreMat,
   );
   orbGroup.add(orbCore);
 
   const orbHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xe87d24,
+    color: 0xffc978,
     transparent: true,
-    opacity: 0.32,
+    opacity: 0.28,
     side: THREE.DoubleSide,
     depthWrite: false,
+    blending: THREE.AdditiveBlending,
   });
   const orbHalo = new THREE.Mesh(
-    new THREE.RingGeometry(1.45, 2.15, 32),
+    new THREE.RingGeometry(1.15, 2.35, 32),
     orbHaloMat,
   );
   orbGroup.add(orbHalo);
 
-  // Subtle compass cross-bars on sun orb
-  const crossGeo = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(-2.6, 0, 0),
-    new THREE.Vector3(2.6, 0, 0),
-    new THREE.Vector3(0, -2.6, 0),
-    new THREE.Vector3(0, 2.6, 0),
-  ]);
-  const crossMat = new THREE.LineBasicMaterial({
-    color: 0xe87d24,
-    transparent: true,
-    opacity: 0.55,
-  });
-  orbGroup.add(new THREE.LineSegments(crossGeo, crossMat));
-
   group.add(orbGroup);
 
-  // Ray line from sun orb down toward site origin
+  // Subtle solar angle ray guide from sun orb toward site origin
   const rayGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0, 20, 0),
     new THREE.Vector3(0, 0, 0),
@@ -500,11 +662,11 @@ export function createSunGizmoGroup(): SunGizmoRefs {
   const rayLine = new THREE.Line(
     rayGeo,
     new THREE.LineDashedMaterial({
-      color: 0xe87d24,
-      dashSize: 0.9,
-      gapSize: 0.6,
+      color: 0xf4a852,
+      dashSize: 1.0,
+      gapSize: 0.85,
       transparent: true,
-      opacity: 0.45,
+      opacity: 0.28,
     }),
   );
   group.add(rayLine);
@@ -514,9 +676,9 @@ export function createSunGizmoGroup(): SunGizmoRefs {
   const arcLine = new THREE.Line(
     arcGeo,
     new THREE.LineBasicMaterial({
-      color: 0xb8864a,
+      color: 0xe2a964,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.28,
     }),
   );
   group.add(arcLine);
@@ -541,18 +703,29 @@ export function updateSunGizmo(
   refs.group.visible = cfg.showSunGizmo;
   if (!cfg.showSunGizmo) return;
 
-  refs.orbGroup.position.copy(solar.position);
-  refs.orbGroup.lookAt(cameraPos);
-  refs.orbCoreMat.color.copy(solar.sunColor);
-  refs.orbHaloMat.opacity = 0.18 + 0.25 * solar.twilightFactor;
+  const sunAboveHorizon = solar.altitudeDeg > -1.2;
+  refs.orbGroup.visible = sunAboveHorizon;
+  refs.rayLine.visible = sunAboveHorizon;
 
-  const rayPos = refs.rayLine.geometry.getAttribute(
-    'position',
-  ) as THREE.BufferAttribute;
-  rayPos.setXYZ(0, solar.position.x, solar.position.y, solar.position.z);
-  rayPos.setXYZ(1, 0, 0.2, 0);
-  rayPos.needsUpdate = true;
-  refs.rayLine.computeLineDistances();
+  if (sunAboveHorizon) {
+    refs.orbGroup.position.copy(solar.sunPosition);
+    refs.orbGroup.lookAt(cameraPos);
+    refs.orbCoreMat.color.copy(solar.sunColor);
+    refs.orbHaloMat.opacity = 0.16 + 0.24 * solar.twilightFactor;
+
+    const rayPos = refs.rayLine.geometry.getAttribute(
+      'position',
+    ) as THREE.BufferAttribute;
+    rayPos.setXYZ(
+      0,
+      solar.sunPosition.x,
+      solar.sunPosition.y,
+      solar.sunPosition.z,
+    );
+    rayPos.setXYZ(1, 0, 0.2, 0);
+    rayPos.needsUpdate = true;
+    refs.rayLine.computeLineDistances();
+  }
 
   const arcKey = `${cfg.latitude}_${cfg.dayOfYear}_${cfg.northOffsetDeg}`;
   if (refs.lastArcKey !== arcKey) {
@@ -564,9 +737,10 @@ export function updateSunGizmo(
         cfg.latitude,
         cfg.dayOfYear,
         cfg.northOffsetDeg,
-        34,
+        44,
+        null,
       );
-      if (sample.altitudeDeg >= -2) {
+      if (sample.altitudeDeg >= -1.5) {
         arcPts.push(sample.position);
       }
     }

@@ -51,7 +51,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
   const [activeFolderId, setActiveFolderId] = useState<string>('all');
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectPreset, setNewProjectPreset] =
-    useState<ScenePresetId>('complex');
+    useState<ScenePresetId>('empty_land');
   const [newFolderName, setNewFolderName] = useState('');
   const [snapshotLabel, setSnapshotLabel] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -215,6 +215,7 @@ export const ProjectManagerModal: React.FC<ProjectManagerModalProps> = ({
                   }
                   className="bg-[var(--cad-panel)] border border-[var(--cad-border)] rounded px-2 py-1 text-[11px] text-[var(--cad-text)]"
                 >
+                  <option value="empty_land">Empty Green Land</option>
                   <option value="complex">Atrium Complex</option>
                   <option value="interior">Interior Suite</option>
                   <option value="tower">Timber Hall</option>

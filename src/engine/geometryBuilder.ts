@@ -1790,6 +1790,452 @@ export function buildSingleUnitGroup(
       led.userData.practicalRange = 18;
       break;
     }
+    case 'road_segment': {
+      const w = p.width ?? 14.0;
+      const d = p.depth ?? 6.2;
+      const hasCrosswalk = (p.steps ?? 0) >= 1 && w >= 6.0;
+      const curbW = 0.22;
+      const walkW = 1.15;
+      const laneW = Math.max(2.6, d - (curbW + walkW) * 2);
+      const asphaltMat = makeMat('concrete', data.material.color || '#2A2E33', 0.18, 0.02);
+      const walkMat = makeMat('concrete', '#ABA8A0', 0.14, 0.0);
+      const curbMat = makeMat('concrete', '#96938B', 0.12, 0.0);
+      const stripeMat = makeMat('plaster', '#ECEBE4', 0.15, 0.0);
+
+      // Asphalt carriageway embedded cleanly into terrain pad (-0.025 .. +0.060)
+      addPart(new THREE.BoxGeometry(w, 0.085, laneW), asphaltMat, [0, 0.0175, 0]);
+
+      // Raised Curbs (-0.025 .. +0.115) & Sidewalks (-0.025 .. +0.095)
+      const sideOffset = laneW * 0.5 + curbW * 0.5;
+      const walkOffset = laneW * 0.5 + curbW + walkW * 0.5;
+      for (const s of [-1, 1]) {
+        addPart(new THREE.BoxGeometry(w, 0.14, curbW), curbMat, [0, 0.045, s * sideOffset]);
+        addPart(new THREE.BoxGeometry(w, 0.12, walkW), walkMat, [0, 0.035, s * walkOffset]);
+        // Edge lane boundary lines strictly clear of asphalt (+0.061 .. +0.067)
+        addPart(
+          new THREE.BoxGeometry(Math.max(0.5, w - 0.12), 0.006, 0.085),
+          stripeMat,
+          [0, 0.064, s * (laneW * 0.5 - 0.22)],
+          [0, 0, 0],
+          { noShadow: true },
+        );
+      }
+
+      // Optional mid-block pedestrian zebra crosswalk (steps >= 1)
+      if (hasCrosswalk) {
+        const zebraCount = 6;
+        const spanZ = Math.max(1.8, laneW - 0.62);
+        for (let i = 0; i < zebraCount; i++) {
+          const z = -spanZ * 0.5 + (spanZ * i) / Math.max(1, zebraCount - 1);
+          addPart(
+            new THREE.BoxGeometry(2.2, 0.006, 0.26),
+            stripeMat,
+            [0, 0.064, z],
+            [0, 0, 0],
+            { noShadow: true },
+          );
+        }
+        // Approach stop bars on right-hand lanes
+        addPart(
+          new THREE.BoxGeometry(0.16, 0.006, laneW * 0.42),
+          stripeMat,
+          [-2.05, 0.064, laneW * 0.24],
+          [0, 0, 0],
+          { noShadow: true },
+        );
+        addPart(
+          new THREE.BoxGeometry(0.16, 0.006, laneW * 0.42),
+          stripeMat,
+          [2.05, 0.064, -laneW * 0.24],
+          [0, 0, 0],
+          { noShadow: true },
+        );
+      }
+
+      // Dashed center road divider lines (skipping crosswalk zone cleanly)
+      const dashCount = Math.max(2, Math.round(w / 2.2));
+      const stepX = w / dashCount;
+      for (let i = 0; i < dashCount; i++) {
+        const dx = -w * 0.5 + stepX * (i + 0.5);
+        if (hasCrosswalk && Math.abs(dx) < 2.65) continue;
+        addPart(
+          new THREE.BoxGeometry(Math.min(1.15, stepX * 0.52), 0.006, 0.1),
+          stripeMat,
+          [dx, 0.064, 0],
+          [0, 0, 0],
+          { noShadow: true },
+        );
+      }
+      break;
+    }
+    case 'road_intersection': {
+      const w = p.width ?? 6.8;
+      const d = p.depth ?? 6.8;
+      const asphaltMat = makeMat('concrete', data.material.color || '#2A2E33', 0.18, 0.02);
+      const walkMat = makeMat('concrete', '#ABA8A0', 0.14, 0.0);
+      const curbMat = makeMat('concrete', '#96938B', 0.12, 0.0);
+      const stripeMat = makeMat('plaster', '#ECEBE4', 0.15, 0.0);
+
+      // Intersection asphalt pad embedded into terrain (-0.025 .. +0.060)
+      addPart(new THREE.BoxGeometry(w, 0.085, d), asphaltMat, [0, 0.0175, 0]);
+
+      // 4 Corner sidewalk islands matching road_segment curb+sidewalk width (1.37m)
+      const cornerW = Math.min(w * 0.28, 1.37);
+      const cornerD = Math.min(d * 0.28, 1.37);
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          const cx = sx * (w * 0.5 - cornerW * 0.5);
+          const cz = sz * (d * 0.5 - cornerD * 0.5);
+          addPart(new THREE.BoxGeometry(cornerW, 0.12, cornerD), walkMat, [cx, 0.035, cz]);
+          // Crisp curb borders along interior road-facing edges
+          addPart(new THREE.BoxGeometry(cornerW, 0.14, 0.2), curbMat, [
+            cx,
+            0.045,
+            sz * (d * 0.5 - cornerD + 0.1),
+          ]);
+          addPart(new THREE.BoxGeometry(0.2, 0.14, cornerD), curbMat, [
+            sx * (w * 0.5 - cornerW + 0.1),
+            0.045,
+            cz,
+          ]);
+        }
+      }
+
+      // Zebra pedestrian crosswalk bars strictly inside road clearings
+      const spanX = Math.max(1.6, w - cornerW * 2 - 0.5);
+      const spanZ = Math.max(1.6, d - cornerD * 2 - 0.5);
+      const barCount = 5;
+      for (let i = 0; i < barCount; i++) {
+        const tx = -spanX * 0.45 + (spanX * 0.9 * i) / Math.max(1, barCount - 1);
+        const tz = -spanZ * 0.45 + (spanZ * 0.9 * i) / Math.max(1, barCount - 1);
+        for (const s of [-1, 1]) {
+          addPart(
+            new THREE.BoxGeometry(0.26, 0.006, 1.05),
+            stripeMat,
+            [tx, 0.064, s * (d * 0.5 - 0.65)],
+            [0, 0, 0],
+            { noShadow: true },
+          );
+          addPart(
+            new THREE.BoxGeometry(1.05, 0.006, 0.26),
+            stripeMat,
+            [s * (w * 0.5 - 0.65), 0.064, tz],
+            [0, 0, 0],
+            { noShadow: true },
+          );
+        }
+      }
+      break;
+    }
+    case 'tree': {
+      const h = p.height ?? 5.4;
+      const r = p.radius ?? 1.7;
+      const barkMat = makeMat('oak', '#5B402A', 0.35, 0.0);
+      const leafBaseMat = makeMat('clay', data.material.color || '#3D6E2D', 0.38, 0.0);
+      const leafMidMat = makeMat('clay', '#4D8437', 0.36, 0.0);
+      const leafSunMat = makeMat('clay', '#609844', 0.34, 0.0);
+
+      // Trunk + angled structural boughs
+      const trunkH = h * 0.46;
+      addPart(
+        new THREE.CylinderGeometry(0.14, 0.23, trunkH, 8),
+        barkMat,
+        [0, trunkH * 0.5, 0],
+      );
+      for (let i = 0; i < 3; i++) {
+        const ang = (i / 3) * Math.PI * 2 + 0.4;
+        addPart(
+          new THREE.CylinderGeometry(0.05, 0.1, trunkH * 0.65, 6),
+          barkMat,
+          [Math.cos(ang) * r * 0.24, trunkH * 0.92, Math.sin(ang) * r * 0.24],
+          [Math.sin(ang) * 0.48, 0, -Math.cos(ang) * 0.48],
+        );
+      }
+
+      // Layered organic canopy clusters (low-poly icosahedron volumes)
+      const crownY = h * 0.62;
+      addPart(
+        new THREE.IcosahedronGeometry(r * 0.88, 1),
+        leafBaseMat,
+        [0, crownY, 0],
+        [0.2, 0.4, 0.1],
+      );
+      addPart(
+        new THREE.IcosahedronGeometry(r * 0.68, 1),
+        leafMidMat,
+        [r * 0.42, crownY - r * 0.14, r * 0.26],
+        [0, 0.9, 0.2],
+      );
+      addPart(
+        new THREE.IcosahedronGeometry(r * 0.65, 1),
+        leafMidMat,
+        [-r * 0.38, crownY - r * 0.1, -r * 0.3],
+        [0.3, 0.2, 0],
+      );
+      addPart(
+        new THREE.IcosahedronGeometry(r * 0.62, 1),
+        leafSunMat,
+        [-r * 0.12, crownY + r * 0.55, r * 0.14],
+        [0.1, 0.6, 0.2],
+      );
+      break;
+    }
+    case 'person': {
+      const h = p.height ?? 1.75;
+      const scale = h / 1.75;
+      const jacketMat = makeMat('fabric', data.material.color || '#C86A38', 0.2, 0.0);
+      const pantsMat = makeMat('fabric', '#2D3744', 0.25, 0.0);
+      const skinMat = makeMat('clay', '#D4A584', 0.12, 0.0);
+      const hairMat = makeMat('clay', '#2A231E', 0.3, 0.0);
+
+      // Legs
+      for (const sx of [-1, 1]) {
+        addPart(
+          new THREE.CylinderGeometry(0.068 * scale, 0.056 * scale, 0.82 * scale, 8),
+          pantsMat,
+          [sx * 0.095 * scale, 0.41 * scale, 0],
+        );
+        addPart(
+          new THREE.BoxGeometry(0.11 * scale, 0.06 * scale, 0.21 * scale),
+          hairMat,
+          [sx * 0.095 * scale, 0.03 * scale, 0.03 * scale],
+        );
+      }
+      // Torso jacket
+      addPart(
+        new THREE.CylinderGeometry(0.17 * scale, 0.145 * scale, 0.58 * scale, 10),
+        jacketMat,
+        [0, 1.11 * scale, 0],
+      );
+      // Arms
+      for (const sx of [-1, 1]) {
+        addPart(
+          new THREE.CylinderGeometry(0.048 * scale, 0.04 * scale, 0.54 * scale, 8),
+          jacketMat,
+          [sx * 0.22 * scale, 1.08 * scale, 0],
+          [sx * 0.08, 0, -sx * 0.09],
+        );
+      }
+      // Neck & Head & Hair
+      addPart(
+        new THREE.CylinderGeometry(0.045 * scale, 0.05 * scale, 0.1 * scale, 8),
+        skinMat,
+        [0, 1.44 * scale, 0],
+      );
+      addPart(
+        new THREE.SphereGeometry(0.115 * scale, 12, 10),
+        skinMat,
+        [0, 1.58 * scale, 0],
+      );
+      addPart(
+        new THREE.SphereGeometry(0.12 * scale, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.56),
+        hairMat,
+        [0, 1.6 * scale, -0.01 * scale],
+      );
+      break;
+    }
+    case 'car': {
+      const len = p.width ?? 4.4;
+      const h = p.height ?? 1.48;
+      const w = p.depth ?? 1.88;
+      const bodyMat = makeMat('aluminum', data.material.color || '#A7B2BD', -0.05, 0.72);
+      const cabinGlassMat = makeMat('glass', '#1B2834', -0.22, 0.25);
+      const tireMat = makeMat('clay', '#1E2024', 0.45, 0.05);
+      const rimMat = makeMat('aluminum', '#CFD4D8', -0.1, 0.9);
+      const headLightMat = new THREE.MeshStandardMaterial({
+        color: 0xfff8e6,
+        emissive: new THREE.Color(0xffe7b8),
+        emissiveIntensity: 1.4,
+        roughness: 0.2,
+        clippingPlanes,
+      });
+      const tailLightMat = new THREE.MeshStandardMaterial({
+        color: 0xc92a2a,
+        emissive: new THREE.Color(0xb82020),
+        emissiveIntensity: 1.1,
+        roughness: 0.25,
+        clippingPlanes,
+      });
+
+      const wheelR = h * 0.225;
+      const clearance = wheelR * 0.62;
+      const beltY = wheelR + h * 0.34;
+      const roofY = h * 0.96;
+
+      // Sculpted automotive fastback body profile extruded across width
+      const bodyDepth = w * 0.84;
+      const bodyShape = new THREE.Shape();
+      bodyShape.moveTo(-len * 0.49, clearance);
+      bodyShape.lineTo(len * 0.49, clearance);
+      bodyShape.lineTo(len * 0.49, beltY * 0.84);
+      bodyShape.lineTo(len * 0.43, beltY);
+      bodyShape.lineTo(len * 0.22, beltY + 0.03);
+      bodyShape.lineTo(len * 0.06, roofY);
+      bodyShape.lineTo(-len * 0.19, roofY);
+      bodyShape.lineTo(-len * 0.39, beltY + 0.04);
+      bodyShape.lineTo(-len * 0.48, beltY);
+      bodyShape.closePath();
+
+      const bodyGeo = new THREE.ExtrudeGeometry(bodyShape, {
+        depth: bodyDepth,
+        bevelEnabled: true,
+        bevelThickness: 0.05,
+        bevelSize: 0.035,
+        bevelSegments: 2,
+      });
+      bodyGeo.translate(0, 0, -bodyDepth * 0.5);
+      addPart(bodyGeo, bodyMat, [0, 0, 0]);
+
+      // Recessed dark lower rocker & diffuser trim
+      addPart(
+        new THREE.BoxGeometry(len * 0.96, h * 0.1, w * 0.88),
+        tireMat,
+        [0, clearance + 0.02, 0],
+      );
+
+      // Tinted cabin greenhouse extending slightly proud on side windows + raked windshields
+      const glassDepth = w * 0.88;
+      const glassShape = new THREE.Shape();
+      glassShape.moveTo(-len * 0.34, beltY + 0.03);
+      glassShape.lineTo(len * 0.2, beltY + 0.025);
+      glassShape.lineTo(len * 0.05, roofY - 0.055);
+      glassShape.lineTo(-len * 0.18, roofY - 0.055);
+      glassShape.closePath();
+
+      const glassGeo = new THREE.ExtrudeGeometry(glassShape, {
+        depth: glassDepth,
+        bevelEnabled: false,
+      });
+      glassGeo.translate(0, 0, -glassDepth * 0.5);
+      addPart(glassGeo, cabinGlassMat, [0, 0, 0]);
+
+      // Flush front windshield & rear glass panes proud of angled pillars
+      addPart(
+        new THREE.BoxGeometry(0.03, h * 0.36, w * 0.78),
+        cabinGlassMat,
+        [len * 0.145, beltY + (roofY - beltY) * 0.48, 0],
+        [0, 0, 0.54],
+      );
+      addPart(
+        new THREE.BoxGeometry(0.03, h * 0.36, w * 0.78),
+        cabinGlassMat,
+        [-len * 0.285, beltY + (roofY - beltY) * 0.48, 0],
+        [0, 0, -0.59],
+      );
+
+      // 4 Wheels + alloy rims resting cleanly at y = 0
+      const wheelX = len * 0.31;
+      const wheelZ = w * 0.445;
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          addPart(
+            new THREE.CylinderGeometry(wheelR, wheelR, 0.22, 16),
+            tireMat,
+            [sx * wheelX, wheelR, sz * wheelZ],
+            [Math.PI / 2, 0, 0],
+          );
+          addPart(
+            new THREE.CylinderGeometry(wheelR * 0.58, wheelR * 0.58, 0.232, 12),
+            rimMat,
+            [sx * wheelX, wheelR, sz * wheelZ],
+            [Math.PI / 2, 0, 0],
+          );
+        }
+      }
+
+      // Front headlights (+X front) & Rear taillights (-X rear) proud of bumper bevel
+      const frontX = len * 0.49 + 0.042;
+      const rearX = -(len * 0.49 + 0.042);
+      for (const sz of [-1, 1]) {
+        addPart(
+          new THREE.BoxGeometry(0.035, 0.1, 0.32),
+          headLightMat,
+          [frontX, beltY * 0.78, sz * w * 0.3],
+          [0, 0, 0],
+          { noShadow: true },
+        );
+        addPart(
+          new THREE.BoxGeometry(0.035, 0.095, 0.34),
+          tailLightMat,
+          [rearX, beltY * 0.85, sz * w * 0.3],
+          [0, 0, 0],
+          { noShadow: true },
+        );
+      }
+      break;
+    }
+    case 'street_lamp': {
+      const h = p.height ?? 4.8;
+      const poleMat = makeMat('steel', data.material.color || '#2B2F34', -0.05, 0.7);
+      const emitterMat = new THREE.MeshStandardMaterial({
+        color: 0xfff3d4,
+        emissive: new THREE.Color(0xffcc7a),
+        emissiveIntensity: 1.9,
+        roughness: 0.2,
+        clippingPlanes,
+      });
+
+      // Flanged base pedestal + tapered pole
+      addPart(new THREE.CylinderGeometry(0.14, 0.19, 0.42, 10), poleMat, [0, 0.21, 0]);
+      addPart(new THREE.CylinderGeometry(0.055, 0.095, h - 0.4, 10), poleMat, [
+        0,
+        (h + 0.4) * 0.5,
+        0,
+      ]);
+      // Cantilever luminaire arm + head
+      addPart(new THREE.BoxGeometry(1.15, 0.07, 0.09), poleMat, [0.54, h - 0.04, 0]);
+      addPart(new THREE.BoxGeometry(0.56, 0.1, 0.28), poleMat, [1.02, h - 0.05, 0]);
+      const lampLed = addPart(
+        new THREE.BoxGeometry(0.42, 0.04, 0.2),
+        emitterMat,
+        [1.02, h - 0.11, 0],
+        [0, 0, 0],
+        { noShadow: true, noMerge: true },
+      );
+      lampLed.userData.practicalLightAnchor = true;
+      lampLed.userData.practicalRange = 16;
+      break;
+    }
+    case 'park_bench': {
+      const w = p.width ?? 1.85;
+      const h = p.height ?? 0.82;
+      const d = p.depth ?? 0.62;
+      const woodMat = makeMat('oak', data.material.color || '#9A7248', 0.15, 0.0);
+      const legMat = makeMat('steel', '#26292D', -0.05, 0.75);
+
+      // Steel side frames
+      for (const sx of [-1, 1]) {
+        const px = sx * (w * 0.42);
+        addPart(new THREE.BoxGeometry(0.06, h * 0.52, d * 0.88), legMat, [
+          px,
+          h * 0.26,
+          0,
+        ]);
+        addPart(
+          new THREE.BoxGeometry(0.06, h * 0.55, 0.06),
+          legMat,
+          [px, h * 0.72, -d * 0.38],
+          [-0.18, 0, 0],
+        );
+      }
+      // Slatted oak seat & backrest
+      for (let i = 0; i < 3; i++) {
+        addPart(new THREE.BoxGeometry(w, 0.045, d * 0.24), woodMat, [
+          0,
+          h * 0.53,
+          -d * 0.24 + i * d * 0.27,
+        ]);
+      }
+      for (let i = 0; i < 2; i++) {
+        addPart(
+          new THREE.BoxGeometry(w, 0.12, 0.04),
+          woodMat,
+          [0, h * (0.68 + i * 0.18), -d * (0.37 + i * 0.03)],
+          [-0.18, 0, 0],
+        );
+      }
+      break;
+    }
     case 'extruded_cad': {
       const pts = data.cadPoints || [
         { x: -1, z: -1 },
@@ -2074,6 +2520,13 @@ export function createObjectTemplate(
     mep_duct: 'HVAC Duct Trunk',
     railing: 'Safety Glass Balustrade',
     studio_light: 'Site / Studio Floodlight',
+    road_segment: 'Asphalt Road Segment',
+    road_intersection: 'Crosswalk Intersection',
+    tree: 'Landscape Tree',
+    person: 'Scale Person',
+    car: 'Urban Sedan EV',
+    street_lamp: 'Street Lamp Post',
+    park_bench: 'Timber Plaza Bench',
     extruded_cad: 'Extruded Sketch',
     custom_mesh: 'Editable Mesh',
   };
@@ -2114,6 +2567,13 @@ export function createObjectTemplate(
     mep_duct: { width: 4.8, height: 0.42, depth: 0.55 },
     railing: { width: 3.6, height: 1.05, depth: 0.08 },
     studio_light: { height: 1.85 },
+    road_segment: { width: 14.0, depth: 6.2, steps: 0 },
+    road_intersection: { width: 6.8, depth: 6.8 },
+    tree: { height: 5.4, radius: 1.7 },
+    person: { height: 1.75 },
+    car: { width: 4.4, height: 1.48, depth: 1.88 },
+    street_lamp: { height: 4.8 },
+    park_bench: { width: 1.85, height: 0.82, depth: 0.62 },
   };
 
   const layerMap: Partial<Record<ObjectKind, string>> = {
@@ -2136,6 +2596,12 @@ export function createObjectTemplate(
     laser_level: 'A-SITE',
     tower_crane: 'A-SITE',
     scaffolding: 'A-SITE',
+    road_segment: 'A-SITE',
+    road_intersection: 'A-SITE',
+    tree: 'A-SITE',
+    person: 'A-SITE',
+    car: 'A-SITE',
+    park_bench: 'A-SITE',
     sofa: 'A-INT',
     dining_table: 'A-INT',
     kitchen_island: 'A-INT',
@@ -2146,6 +2612,7 @@ export function createObjectTemplate(
     pendant_light: 'A-LITE',
     floor_lamp: 'A-LITE',
     studio_light: 'A-LITE',
+    street_lamp: 'A-LITE',
   };
 
   const presetMap: Partial<Record<ObjectKind, MaterialConfig['preset']>> = {
@@ -2178,6 +2645,13 @@ export function createObjectTemplate(
     mep_duct: 'aluminum',
     railing: 'aluminum',
     studio_light: 'steel',
+    road_segment: 'concrete',
+    road_intersection: 'concrete',
+    tree: 'clay',
+    person: 'fabric',
+    car: 'aluminum',
+    street_lamp: 'steel',
+    park_bench: 'oak',
     extruded_cad: 'concrete',
   };
 
@@ -2202,12 +2676,22 @@ export function createObjectTemplate(
     defaultObj.material.color = '#E87D24';
   } else if (kind === 'tower_crane') {
     defaultObj.material.color = '#D99B26';
+  } else if (kind === 'road_segment' || kind === 'road_intersection') {
+    defaultObj.material.color = '#2A2E33';
+  } else if (kind === 'tree') {
+    defaultObj.material.color = '#3D6E2D';
+  } else if (kind === 'person') {
+    defaultObj.material.color = '#C86A38';
+  } else if (kind === 'car') {
+    defaultObj.material.color = '#B0BAC4';
+  } else if (kind === 'street_lamp') {
+    defaultObj.material.color = '#2B2F34';
   }
   return defaultObj;
 }
 
 export function getPresetScene(presetId: ScenePresetId): SceneObjectData[] {
-  if (presetId === 'blank') return [];
+  if (presetId === 'blank' || presetId === 'empty_land') return [];
 
   if (presetId === 'gears') {
     return [
@@ -2995,6 +3479,231 @@ export function getPresetScene(presetId: ScenePresetId): SceneObjectData[] {
       scale: { x: 1, y: 1, z: 1 },
       params: { width: 16.4, height: 0.38, depth: 11.8 },
       material: createDefaultMaterial('concrete'),
+      modifiers: createDefaultModifiers(),
+    },
+    // Seamless Atrium Boulevard with integrated mid-block crosswalk & street lamps
+    {
+      id: nextId('road_boulevard'),
+      name: 'Atrium Boulevard & Crosswalk',
+      kind: 'road_segment',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 0, y: 0, z: 11.4 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 28.0, depth: 6.2, steps: 1 },
+      material: { ...createDefaultMaterial('concrete'), color: '#2A2E33' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('lamp_west'),
+      name: 'West Boulevard Street Lamp',
+      kind: 'street_lamp',
+      layer: 'A-LITE',
+      visible: true,
+      locked: false,
+      position: { x: -5.2, y: 0.095, z: 8.88 },
+      rotation: { x: 0, y: -Math.PI / 2, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 4.8 },
+      material: { ...createDefaultMaterial('steel'), color: '#2B2F34' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('lamp_east'),
+      name: 'East Boulevard Street Lamp',
+      kind: 'street_lamp',
+      layer: 'A-LITE',
+      visible: true,
+      locked: false,
+      position: { x: 5.2, y: 0.095, z: 8.88 },
+      rotation: { x: 0, y: -Math.PI / 2, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 4.8 },
+      material: { ...createDefaultMaterial('steel'), color: '#2B2F34' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('bench_west'),
+      name: 'West Plaza Timber Bench',
+      kind: 'park_bench',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: -5.6, y: 0.38, z: 5.9 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 1.9, height: 0.82, depth: 0.62 },
+      material: createDefaultMaterial('oak'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('bench_east'),
+      name: 'East Plaza Timber Bench',
+      kind: 'park_bench',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 5.6, y: 0.38, z: 5.9 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 1.9, height: 0.82, depth: 0.62 },
+      material: createDefaultMaterial('oak'),
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('tree_sw'),
+      name: 'Southwest Lawn Oak',
+      kind: 'tree',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: -11.4, y: 0, z: 4.8 },
+      rotation: { x: 0, y: 0.5, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 5.8, radius: 1.9 },
+      material: { ...createDefaultMaterial('clay'), color: '#3D6E2D' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('tree_nw'),
+      name: 'Northwest Courtyard Maple',
+      kind: 'tree',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: -11.2, y: 0, z: -4.2 },
+      rotation: { x: 0, y: 1.8, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 6.4, radius: 2.0 },
+      material: { ...createDefaultMaterial('clay'), color: '#457632' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('tree_se'),
+      name: 'Southeast Lawn Oak',
+      kind: 'tree',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 11.4, y: 0, z: 4.8 },
+      rotation: { x: 0, y: 2.4, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 5.4, radius: 1.75 },
+      material: { ...createDefaultMaterial('clay'), color: '#3E722F' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('tree_ne'),
+      name: 'Northeast Park Tree',
+      kind: 'tree',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 11.2, y: 0, z: -4.4 },
+      rotation: { x: 0, y: 0.9, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 6.1, radius: 1.85 },
+      material: { ...createDefaultMaterial('clay'), color: '#3A6A2A' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('car_eastbound'),
+      name: 'Eastbound Urban Sedan',
+      kind: 'car',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: -6.8, y: 0.06, z: 12.25 },
+      rotation: { x: 0, y: 0, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 4.4, height: 1.48, depth: 1.88 },
+      material: { ...createDefaultMaterial('aluminum'), color: '#C2CBD4' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('car_westbound'),
+      name: 'Westbound Coupe EV',
+      kind: 'car',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 7.4, y: 0.06, z: 10.55 },
+      rotation: { x: 0, y: Math.PI, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { width: 4.3, height: 1.46, depth: 1.86 },
+      material: { ...createDefaultMaterial('aluminum'), color: '#9E4B35' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('person_plaza1'),
+      name: 'Pedestrian Entering Plaza',
+      kind: 'person',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 1.1, y: 0.38, z: 5.8 },
+      rotation: { x: 0, y: 2.8, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 1.76 },
+      material: { ...createDefaultMaterial('fabric'), color: '#C86A38' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('person_plaza2'),
+      name: 'Architect on Terrace',
+      kind: 'person',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: -2.4, y: 0.38, z: 5.6 },
+      rotation: { x: 0, y: 0.6, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 1.72 },
+      material: { ...createDefaultMaterial('fabric'), color: '#475563' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('person_walk1'),
+      name: 'Sidewalk Pedestrian West',
+      kind: 'person',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: -4.1, y: 0.095, z: 8.9 },
+      rotation: { x: 0, y: Math.PI / 2, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 1.78 },
+      material: { ...createDefaultMaterial('fabric'), color: '#7D6A4E' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('person_cross'),
+      name: 'Crosswalk Pedestrian',
+      kind: 'person',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 0.35, y: 0.06, z: 11.2 },
+      rotation: { x: 0, y: Math.PI, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 1.68 },
+      material: { ...createDefaultMaterial('fabric'), color: '#5A7552' },
+      modifiers: createDefaultModifiers(),
+    },
+    {
+      id: nextId('person_lobby'),
+      name: 'Atrium Visitor',
+      kind: 'person',
+      layer: 'A-SITE',
+      visible: true,
+      locked: false,
+      position: { x: 2.2, y: 0.38, z: 2.5 },
+      rotation: { x: 0, y: -0.9, z: 0 },
+      scale: { x: 1, y: 1, z: 1 },
+      params: { height: 1.74 },
+      material: { ...createDefaultMaterial('fabric'), color: '#8A543E' },
       modifiers: createDefaultModifiers(),
     },
   ];

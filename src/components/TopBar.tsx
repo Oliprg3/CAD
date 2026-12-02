@@ -16,6 +16,7 @@ import {
   Moon,
   PanelLeft,
   PenTool,
+  Plus,
   Printer,
   Ruler,
   Search,
@@ -48,6 +49,7 @@ interface TopBarProps {
   onToggleFullscreen: () => void;
   onOpenCommandPalette: () => void;
   onOpenProjects: () => void;
+  onNewEmptyLand: () => void;
   onSaveSnapshot: () => void;
   onOpenShortcuts: () => void;
   onLoadPreset: (preset: ScenePresetId) => void;
@@ -79,6 +81,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleFullscreen,
   onOpenCommandPalette,
   onOpenProjects,
+  onNewEmptyLand,
   onSaveSnapshot,
   onOpenShortcuts,
   onLoadPreset,
@@ -286,6 +289,22 @@ export const TopBar: React.FC<TopBarProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  onNewEmptyLand();
+                  setMenuOpen(null);
+                }}
+                className="w-full text-left px-3 py-1.5 hover:bg-[var(--cad-hover)] flex items-center justify-between font-medium"
+              >
+                <span className="flex items-center gap-2">
+                  <Plus className="w-3.5 h-3.5 text-[var(--cad-accent)]" />
+                  <span>New Empty Green Land</span>
+                </span>
+                <span className="text-[10px] text-[var(--cad-accent)] font-semibold">
+                  New
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   onOpenProjects();
                   setMenuOpen(null);
                 }}
@@ -306,7 +325,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               >
                 <span className="flex items-center gap-2">
                   <Camera className="w-3.5 h-3.5 text-[var(--cad-accent)]" />
-                  <span>Save Version Snapshot</span>
+                  <span>Save Project &amp; Snapshot</span>
                 </span>
                 <span className="text-[10px] font-mono-tabular text-[var(--cad-text-muted)]">
                   Ctrl+S
@@ -330,12 +349,13 @@ export const TopBar: React.FC<TopBarProps> = ({
               </div>
               {(
                 [
+                  ['empty_land', 'Empty Green Land Site', 'New'],
                   ['complex', 'Grand 3-Story Atrium', 'Arch'],
                   ['interior', 'Penthouse Interior Suite', 'Interior'],
                   ['tower', 'Atrium Timber Hall', 'Arch'],
                   ['pavilion', 'Courtyard Pavilion', 'Arch'],
                   ['gears', 'Planetary Gear Rig', 'CAD'],
-                  ['blank', 'Blank Drafting Sheet', 'New'],
+                  ['blank', 'Blank Drafting Sheet', 'Flat'],
                 ] as Array<[ScenePresetId, string, string]>
               ).map(([presetId, title, tag]) => (
                 <button

@@ -60,6 +60,7 @@ import {
   createProjectRecord,
   createSnapshotForProject,
   loadWorkspaceStore,
+  loadWorkspaceStoreFromIDB,
   readCrashRecovery,
   saveWorkspaceStore,
   WorkspaceStoreState,
@@ -74,6 +75,7 @@ import { getTerrainHeightAt } from './engine/terrainEngine';
 import {
   CadLayer,
   CadSettings,
+  CameraPose,
   CameraPreset,
   CustomMeshPayload,
   DraftTool,
@@ -110,8 +112,57 @@ export default function App() {
   const viewportRef = useRef<ViewportHandle>(null);
   const navCubeRef = useRef<NavCubeHandle>(null);
 
-  const [workspace, setWorkspace] = useState<WorkspaceStoreState>(() =>
-    loadWorkspaceStore(),
+  const initialBootstrapRef = useRef<{
+    store: WorkspaceStoreState;
+    recoveredFromCrash: boolean;
+  } | null>(null);
+  if (!initialBootstrapRef.current) {
+    const baseStore = loadWorkspaceStore();
+    const rec = readCrashRecovery();
+    const activeProj =
+      baseStore.projects.find((p) => p.id === baseStore.activeProjectId) ||
+      baseStore.projects[0];
+    if (
+      rec &&
+      activeProj &&
+      rec.projectId === activeProj.id &&
+      rec.savedAt > activeProj.updatedAt + 500
+    ) {
+      const recoveredStore: WorkspaceStoreState = {
+        ...baseStore,
+        projects: baseStore.projects.map((p) =>
+          p.id === activeProj.id
+            ? {
+                ...p,
+                updatedAt: rec.savedAt,
+                objects: rec.objects,
+                entities2d: rec.entities2d ?? p.entities2d,
+                blocks2d: rec.blocks2d ?? p.blocks2d,
+                sheetConfig: rec.sheetConfig ?? p.sheetConfig,
+                layers: rec.layers ?? p.layers,
+                terrainConfig: rec.terrainConfig ?? p.terrainConfig,
+                sunConfig: rec.sunConfig ?? p.sunConfig,
+                cadSettings: rec.cadSettings ?? p.cadSettings,
+              }
+            : p,
+        ),
+      };
+      saveWorkspaceStore(recoveredStore);
+      clearCrashRecovery();
+      initialBootstrapRef.current = {
+        store: recoveredStore,
+        recoveredFromCrash: true,
+      };
+    } else {
+      initialBootstrapRef.current = {
+        store: baseStore,
+        recoveredFromCrash: false,
+      };
+    }
+  }
+
+  const [workspace, setWorkspace] = useState<WorkspaceStoreState>(
+    () => initialBootstrapRef.current!.store,
   );
   const activeProject = useMemo(
     () =>
@@ -121,18 +172,7 @@ export default function App() {
   );
 
   const [crashRecoveryBanner, setCrashRecoveryBanner] =
-    useState<CrashRecoveryPayload | null>(() => {
-      const rec = readCrashRecovery();
-      const initialStore = loadWorkspaceStore();
-      const proj =
-        initialStore.projects.find(
-          (p) => p.id === initialStore.activeProjectId,
-        ) || initialStore.projects[0];
-      if (rec && proj && rec.savedAt > proj.updatedAt + 1500) {
-        return rec;
-      }
-      return null;
-    });
+    useState<CrashRecoveryPayload | null>(null);
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
@@ -184,8 +224,10 @@ export default function App() {
   const entities2d = currentHistoryEntry?.entities2d ?? [];
   const blocks2d = currentHistoryEntry?.blocks2d ?? [];
 
-  const [selectedId, setSelectedId] = useState<string | null>(
-    activeProject.objects[0]?.id || null,
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    activeProject.selectedId !== undefined
+      ? activeProject.selectedId
+      : activeProject.objects[0]?.id || null,
   );
   const [selectedVertexIndex, setSelectedVertexIndex] = useState<number | null>(
     null,
@@ -194,9 +236,12 @@ export default function App() {
     null,
   );
 
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('object');
-  const [layoutPreset, setLayoutPreset] =
-    useState<WorkspaceLayoutPreset>('modeling');
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
+    () => activeProject.workspaceMode || 'object',
+  );
+  const [layoutPreset, setLayoutPreset] = useState<WorkspaceLayoutPreset>(
+    () => activeProject.layoutPreset || 'modeling',
+  );
   const [transformTool, setTransformTool] = useState<TransformTool>('translate');
   const [editSubMode, setEditSubMode] = useState<EditSubMode>('vertex');
   const [sculptBrush, setSculptBrush] = useState<SculptBrush>('draw');
@@ -204,7 +249,9 @@ export default function App() {
   const [sculptStrength, setSculptStrength] = useState(0.65);
 
   const [draftTool, setDraftTool] = useState<DraftTool>('wall');
-  const [shadingMode, setShadingMode] = useState<ShadingMode>('pbr');
+  const [shadingMode, setShadingMode] = useState<ShadingMode>(
+    () => activeProject.shadingMode || 'pbr',
+  );
   const [hudHidden, setHudHidden] = useState(false);
 
   const [leftDockOpen, setLeftDockOpen] = useState(() =>
@@ -238,7 +285,9 @@ export default function App() {
     activeProject.sunConfig,
   );
 
-  const [measurements, setMeasurements] = useState<MeasurementLine[]>([]);
+  const [measurements, setMeasurements] = useState<MeasurementLine[]>(
+    () => activeProject.measurements || [],
+  );
   const [draftHud, setDraftHud] = useState<DraftHudInfo>({
     cursor: null,
     pointsCount: 0,
@@ -292,9 +341,14 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Debounced Workspace Autosave & Synchronous Unload Persistence
+  // Fast Debounced Autosave, IndexedDB Hydration & Synchronous Lifecycle Exit Persistence
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
+  const cameraPoseRef = useRef<CameraPose | undefined>(activeProject.cameraPose);
+  const hasUserMutatedRef = useRef(false);
+  const skipNextAutosaveRef = useRef(true);
+  const lastSunSaveRef = useRef(0);
+  const saveTimerRef = useRef<number | null>(null);
 
   const latestSceneRef = useRef({
     activeProjectId: activeProject.id,
@@ -307,6 +361,12 @@ export default function App() {
     terrainConfig,
     sunConfig,
     cadSettings,
+    measurements,
+    shadingMode,
+    workspaceMode,
+    layoutPreset,
+    selectedId,
+    cameraPose: cameraPoseRef.current,
   });
   latestSceneRef.current = {
     activeProjectId: activeProject.id,
@@ -319,11 +379,22 @@ export default function App() {
     terrainConfig,
     sunConfig,
     cadSettings,
+    measurements,
+    shadingMode,
+    workspaceMode,
+    layoutPreset,
+    selectedId,
+    cameraPose: cameraPoseRef.current,
   };
 
   const flushActiveProjectIntoStore = useCallback(
     (baseStore: WorkspaceStoreState): WorkspaceStoreState => {
       const cur = latestSceneRef.current;
+      const livePose =
+        viewportRef.current?.getCameraPose() ??
+        cameraPoseRef.current ??
+        cur.cameraPose;
+      cameraPoseRef.current = livePose;
       return {
         ...baseStore,
         projects: baseStore.projects.map((p) =>
@@ -339,6 +410,12 @@ export default function App() {
                 terrainConfig: cur.terrainConfig,
                 sunConfig: cur.sunConfig,
                 cadSettings: cur.cadSettings,
+                measurements: cur.measurements,
+                shadingMode: cur.shadingMode,
+                workspaceMode: cur.workspaceMode,
+                layoutPreset: cur.layoutPreset,
+                selectedId: cur.selectedId,
+                cameraPose: livePose,
               }
             : p,
         ),
@@ -347,30 +424,135 @@ export default function App() {
     [],
   );
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
+  const persistWorkspaceNow = useCallback(
+    (updateReactState = true) => {
       const cur = latestSceneRef.current;
-      writeCrashRecovery({
-        projectId: cur.activeProjectId,
-        projectName: cur.projectName,
-        savedAt: Date.now(),
-        objects: cur.objects,
-        entities2d: cur.entities2d,
-        blocks2d: cur.blocks2d,
-        sheetConfig: cur.sheetConfig,
-        layers: cur.layers,
-        terrainConfig: cur.terrainConfig,
-        sunConfig: cur.sunConfig,
-        cadSettings: cur.cadSettings,
-      });
+      const nextStore = flushActiveProjectIntoStore(workspaceRef.current);
+      workspaceRef.current = nextStore;
+      if (updateReactState) {
+        setWorkspace(nextStore);
+      }
+      const saved = saveWorkspaceStore(nextStore);
+      if (saved) {
+        clearCrashRecovery();
+      } else {
+        writeCrashRecovery({
+          projectId: cur.activeProjectId,
+          projectName: cur.projectName,
+          savedAt: Date.now(),
+          objects: cur.objects,
+          entities2d: cur.entities2d,
+          blocks2d: cur.blocks2d,
+          sheetConfig: cur.sheetConfig,
+          layers: cur.layers,
+          terrainConfig: cur.terrainConfig,
+          sunConfig: cur.sunConfig,
+          cadSettings: cur.cadSettings,
+        });
+      }
+    },
+    [flushActiveProjectIntoStore],
+  );
 
-      setWorkspace((prev) => {
-        const nextStore = flushActiveProjectIntoStore(prev);
-        saveWorkspaceStore(nextStore);
-        return nextStore;
+  const scheduleAutosave = useCallback(
+    (delayMs = 150) => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        persistWorkspaceNow(true);
+      }, delayMs);
+    },
+    [persistWorkspaceNow],
+  );
+
+  useEffect(() => {
+    if (initialBootstrapRef.current?.recoveredFromCrash) {
+      showToast('Restored your latest session edits');
+    }
+  }, [showToast]);
+
+  // Hydrate newer/larger lossless workspace from IndexedDB on startup if available
+  useEffect(() => {
+    let cancelled = false;
+    loadWorkspaceStoreFromIDB().then((idbStore) => {
+      if (cancelled || !idbStore || hasUserMutatedRef.current) return;
+      const curStore = workspaceRef.current;
+      const curActive =
+        curStore.projects.find((p) => p.id === curStore.activeProjectId) ||
+        curStore.projects[0];
+      const idbActive =
+        idbStore.projects.find((p) => p.id === idbStore.activeProjectId) ||
+        idbStore.projects[0];
+      if (!idbActive) return;
+
+      const curMaxUpdated = Math.max(
+        ...curStore.projects.map((p) => p.updatedAt || 0),
+      );
+      const idbMaxUpdated = Math.max(
+        ...idbStore.projects.map((p) => p.updatedAt || 0),
+      );
+      const needsHydrate =
+        idbMaxUpdated > curMaxUpdated + 500 ||
+        idbStore.projects.length > curStore.projects.length ||
+        (idbActive.id === curActive?.id &&
+          idbActive.snapshots.length > (curActive?.snapshots.length || 0) &&
+          idbMaxUpdated >= curMaxUpdated);
+
+      if (!needsHydrate) return;
+
+      skipNextAutosaveRef.current = true;
+      workspaceRef.current = idbStore;
+      setWorkspace(idbStore);
+      saveWorkspaceStore(idbStore);
+      setLayers(idbActive.layers);
+      setSheetConfig(
+        idbActive.sheetConfig || createDefaultSheetConfig(idbActive.name),
+      );
+      setTerrainConfig(idbActive.terrainConfig);
+      setSunConfig(idbActive.sunConfig);
+      setCadSettings(idbActive.cadSettings);
+      setMeasurements(idbActive.measurements || []);
+      setShadingMode(idbActive.shadingMode || 'pbr');
+      setWorkspaceMode(idbActive.workspaceMode || 'object');
+      setLayoutPreset(idbActive.layoutPreset || 'modeling');
+      setSelectedId(
+        idbActive.selectedId !== undefined
+          ? idbActive.selectedId
+          : idbActive.objects[0]?.id || null,
+      );
+      cameraPoseRef.current = idbActive.cameraPose;
+      if (idbActive.cameraPose) {
+        viewportRef.current?.setCameraPose(idbActive.cameraPose);
+      }
+      setHistoryState({
+        entries: [
+          {
+            id: nextId('hist'),
+            label: `Loaded ${idbActive.name}`,
+            timestamp: Date.now(),
+            objects: idbActive.objects,
+            entities2d: idbActive.entities2d || [],
+            blocks2d: idbActive.blocks2d || [],
+          },
+        ],
+        index: 0,
       });
-    }, 1100);
-    return () => window.clearTimeout(timer);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Structural & session autosave (runs in 150ms even when sun simulation is playing)
+  useEffect(() => {
+    if (skipNextAutosaveRef.current) {
+      skipNextAutosaveRef.current = false;
+      return;
+    }
+    hasUserMutatedRef.current = true;
+    scheduleAutosave(150);
   }, [
     objects,
     entities2d,
@@ -378,22 +560,62 @@ export default function App() {
     sheetConfig,
     layers,
     terrainConfig,
-    sunConfig,
     cadSettings,
-    flushActiveProjectIntoStore,
+    measurements,
+    shadingMode,
+    workspaceMode,
+    layoutPreset,
+    selectedId,
+    scheduleAutosave,
   ]);
 
+  // Sun config autosave: immediate when stopped, throttled every 2s during continuous playback
+  const sunInitRef = useRef(true);
   useEffect(() => {
-    const onBeforeUnload = () => {
-      const nextStore = flushActiveProjectIntoStore(workspaceRef.current);
-      const saved = saveWorkspaceStore(nextStore);
-      if (saved) {
-        clearCrashRecovery();
+    if (sunInitRef.current) {
+      sunInitRef.current = false;
+      return;
+    }
+    hasUserMutatedRef.current = true;
+    if (!sunConfig.playing) {
+      scheduleAutosave(150);
+      return;
+    }
+    const now = Date.now();
+    if (now - lastSunSaveRef.current >= 2000) {
+      lastSunSaveRef.current = now;
+      persistWorkspaceNow(false);
+    }
+  }, [sunConfig, scheduleAutosave, persistWorkspaceNow]);
+
+  // Synchronous flush on tab close, iframe reload, pagehide, blur, or tab switch
+  useEffect(() => {
+    const flushOnExit = () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      persistWorkspaceNow(false);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushOnExit();
       }
     };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [flushActiveProjectIntoStore]);
+    window.addEventListener('beforeunload', flushOnExit);
+    window.addEventListener('pagehide', flushOnExit);
+    window.addEventListener('blur', flushOnExit);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      window.removeEventListener('beforeunload', flushOnExit);
+      window.removeEventListener('pagehide', flushOnExit);
+      window.removeEventListener('blur', flushOnExit);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [persistWorkspaceNow]);
 
   useEffect(() => {
     if (selectedId && !objects.some((o) => o.id === selectedId)) {
@@ -957,12 +1179,15 @@ export default function App() {
         setTerrainConfig((t) => ({
           ...t,
           enabled: true,
-          padRadius: preset === 'complex' ? 12.0 : 7.5,
+          amplitude: preset === 'empty_land' ? 3.0 : t.amplitude,
+          padRadius:
+            preset === 'complex' ? 22.5 : preset === 'empty_land' ? 18.0 : 7.5,
         }));
       }
       viewportRef.current?.setCameraPreset('persp');
       const labels: Record<ScenePresetId, string> = {
         complex: 'Loaded Grand 3-Story Atrium Complex',
+        empty_land: 'Opened Empty Green Land Site',
         interior: 'Loaded Penthouse Interior Suite',
         pavilion: 'Loaded Courtyard Pavilion',
         tower: 'Loaded Atrium Timber Hall',
@@ -1169,6 +1394,30 @@ export default function App() {
       if (cmd === 'footing' || cmd === 'rebar') {
         return addParamObj('rebar_footing', {}, 'Placed Rebar Pad Footing');
       }
+      if (cmd === 'road' || cmd === 'street') {
+        const w = nums[0] > 0 ? nums[0] : 14.0;
+        const d = nums[1] > 0 ? nums[1] : 6.2;
+        return addParamObj('road_segment', { width: w, depth: d }, `Placed ${w}m asphalt road`);
+      }
+      if (cmd === 'intersection' || cmd === 'crosswalk') {
+        return addParamObj('road_intersection', {}, 'Placed Crosswalk Intersection');
+      }
+      if (cmd === 'tree') {
+        const h = nums[0] > 0 ? nums[0] : 5.4;
+        return addParamObj('tree', { height: h }, `Placed ${h}m landscape tree`);
+      }
+      if (cmd === 'person' || cmd === 'human') {
+        return addParamObj('person', {}, 'Placed Architectural Scale Person');
+      }
+      if (cmd === 'car' || cmd === 'vehicle') {
+        return addParamObj('car', {}, 'Placed Urban Sedan EV');
+      }
+      if (cmd === 'streetlamp' || cmd === 'streetlight') {
+        return addParamObj('street_lamp', {}, 'Placed Street Lamp Post');
+      }
+      if (cmd === 'bench') {
+        return addParamObj('park_bench', {}, 'Placed Timber Plaza Bench');
+      }
       if (cmd === 'ibeam' || cmd === 'beam') {
         const w = nums[0] > 0 ? nums[0] : 5.0;
         return addParamObj(
@@ -1275,6 +1524,8 @@ export default function App() {
       const proj = store.projects.find((p) => p.id === projectId);
       if (!proj) return;
       const nextStore = { ...store, activeProjectId: proj.id };
+      skipNextAutosaveRef.current = true;
+      workspaceRef.current = nextStore;
       setWorkspace(nextStore);
       saveWorkspaceStore(nextStore);
       setLayers(proj.layers);
@@ -1297,13 +1548,24 @@ export default function App() {
         ],
         index: 0,
       });
-      setSelectedId(proj.objects[0]?.id || null);
+      setSelectedId(
+        proj.selectedId !== undefined
+          ? proj.selectedId
+          : proj.objects[0]?.id || null,
+      );
       setSelectedVertexIndex(null);
       setSelectedFaceIndex(null);
-      setMeasurements([]);
-      setWorkspaceMode('object');
+      setMeasurements(proj.measurements || []);
+      setShadingMode(proj.shadingMode || 'pbr');
+      setWorkspaceMode(proj.workspaceMode || 'object');
+      setLayoutPreset(proj.layoutPreset || 'modeling');
+      cameraPoseRef.current = proj.cameraPose;
       viewportRef.current?.cancelDraft();
-      viewportRef.current?.setCameraPreset('persp');
+      if (proj.cameraPose) {
+        viewportRef.current?.setCameraPose(proj.cameraPose);
+      } else {
+        viewportRef.current?.setCameraPreset('persp');
+      }
       showToast(`Opened "${proj.name}"`);
     },
     [workspace, flushActiveProjectIntoStore, showToast],
@@ -1323,6 +1585,29 @@ export default function App() {
     },
     [workspace, flushActiveProjectIntoStore, loadProjectIntoEditor],
   );
+
+  const handleNewEmptyLandProject = useCallback(() => {
+    const flushed = flushActiveProjectIntoStore(workspace);
+    const existingCount = flushed.projects.filter((p) =>
+      p.name.startsWith('Empty Land Site'),
+    ).length;
+    const siteName =
+      existingCount === 0
+        ? 'Empty Land Site'
+        : `Empty Land Site ${existingCount + 1}`;
+    const targetFolder =
+      flushed.folders.find((f) => f.id === 'folder_arch')?.id ||
+      flushed.folders[0]?.id ||
+      'folder_arch';
+    const proj = createProjectRecord(siteName, targetFolder, 'empty_land');
+    const nextStore: WorkspaceStoreState = {
+      ...flushed,
+      activeProjectId: proj.id,
+      projects: [proj, ...flushed.projects],
+    };
+    loadProjectIntoEditor(proj.id, nextStore);
+    setProjectsModalOpen(false);
+  }, [workspace, flushActiveProjectIntoStore, loadProjectIntoEditor]);
 
   const handleDuplicateProject = useCallback(
     (projectId: string) => {
@@ -1405,6 +1690,9 @@ export default function App() {
 
   const handleSaveSnapshot = useCallback(
     (label = '') => {
+      const livePose =
+        viewportRef.current?.getCameraPose() ?? cameraPoseRef.current;
+      cameraPoseRef.current = livePose;
       const currentProj = {
         ...activeProject,
         objects,
@@ -1415,6 +1703,12 @@ export default function App() {
         terrainConfig,
         sunConfig,
         cadSettings,
+        measurements,
+        shadingMode,
+        workspaceMode,
+        layoutPreset,
+        selectedId,
+        cameraPose: livePose,
       };
       const snap = createSnapshotForProject(currentProj, label);
       const nextStore: WorkspaceStoreState = {
@@ -1429,10 +1723,11 @@ export default function App() {
             : p,
         ),
       };
+      workspaceRef.current = nextStore;
       setWorkspace(nextStore);
       saveWorkspaceStore(nextStore);
       clearCrashRecovery();
-      showToast(`Saved snapshot "${snap.label}"`);
+      showToast(`Saved project & snapshot "${snap.label}"`);
     },
     [
       activeProject,
@@ -1444,6 +1739,11 @@ export default function App() {
       terrainConfig,
       sunConfig,
       cadSettings,
+      measurements,
+      shadingMode,
+      workspaceMode,
+      layoutPreset,
+      selectedId,
       workspace,
       showToast,
     ],
@@ -1571,6 +1871,12 @@ export default function App() {
     const shortcutFor = (id: string) =>
       shortcuts.find((s) => s.id === id)?.keyCombo;
     return [
+      {
+        id: 'cmd-new-empty-land',
+        label: 'New File: Empty Green Land Site',
+        category: 'Project',
+        action: handleNewEmptyLandProject,
+      },
       {
         id: 'cmd-save-snap',
         label: 'Save Project Version Snapshot',
@@ -1837,6 +2143,48 @@ export default function App() {
         action: () => handleAddObject('mep_duct'),
       },
       {
+        id: 'cmd-add-road',
+        label: 'Add Asphalt Road Segment',
+        category: 'Site & Urban',
+        action: () => handleAddObject('road_segment'),
+      },
+      {
+        id: 'cmd-add-crosswalk',
+        label: 'Add Crosswalk Intersection',
+        category: 'Site & Urban',
+        action: () => handleAddObject('road_intersection'),
+      },
+      {
+        id: 'cmd-add-tree',
+        label: 'Add Landscape Tree',
+        category: 'Site & Urban',
+        action: () => handleAddObject('tree'),
+      },
+      {
+        id: 'cmd-add-person',
+        label: 'Add Architectural Scale Person',
+        category: 'Site & Urban',
+        action: () => handleAddObject('person'),
+      },
+      {
+        id: 'cmd-add-car',
+        label: 'Add Urban Sedan EV',
+        category: 'Site & Urban',
+        action: () => handleAddObject('car'),
+      },
+      {
+        id: 'cmd-add-streetlamp',
+        label: 'Add Street Lamp Post',
+        category: 'Site & Urban',
+        action: () => handleAddObject('street_lamp'),
+      },
+      {
+        id: 'cmd-add-bench',
+        label: 'Add Timber Plaza Bench',
+        category: 'Site & Urban',
+        action: () => handleAddObject('park_bench'),
+      },
+      {
         id: 'cmd-add-railing',
         label: 'Add Glass Safety Guardrail',
         category: 'Construction',
@@ -1906,6 +2254,7 @@ export default function App() {
   }, [
     theme,
     shortcuts,
+    handleNewEmptyLandProject,
     handleSaveSnapshot,
     handleToggleFullscreen,
     handleApplyLayoutPreset,
@@ -2118,6 +2467,7 @@ export default function App() {
           onToggleFullscreen={handleToggleFullscreen}
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onOpenProjects={() => setProjectsModalOpen(true)}
+          onNewEmptyLand={handleNewEmptyLandProject}
           onSaveSnapshot={() => handleSaveSnapshot()}
           onOpenShortcuts={() => setShortcutsModalOpen(true)}
           onLoadPreset={handleLoadPreset}
@@ -2430,9 +2780,15 @@ export default function App() {
               onDraftHudUpdate={setDraftHud}
               onStatsUpdate={setStats}
               onAdvanceSunTime={handleAdvanceSunTime}
+              initialCameraPose={activeProject.cameraPose}
               onCameraOrientation={(q) =>
                 navCubeRef.current?.applyCameraQuaternion(q)
               }
+              onCameraIdle={(pose) => {
+                cameraPoseRef.current = pose;
+                hasUserMutatedRef.current = true;
+                scheduleAutosave(300);
+              }}
               onContextMenu={(x, y, objectId) =>
                 setContextMenu({ x, y, objectId })
               }

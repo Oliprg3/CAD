@@ -30,6 +30,7 @@ import {
 import {
   CadLayer,
   CadSettings,
+  CameraPose,
   CameraPreset,
   CustomMeshPayload,
   DraftTool,
@@ -54,6 +55,8 @@ export interface ViewportHandle {
   exportGLB: () => Promise<void>;
   exportPNG: () => void;
   setCameraPreset: (preset: CameraPreset) => void;
+  getCameraPose: () => CameraPose | null;
+  setCameraPose: (pose: CameraPose) => void;
   orbitByDelta: (dx: number, dy: number) => void;
   getCameraQuaternion: () => [number, number, number, number];
   focusSelected: (targetId?: string) => void;
@@ -125,7 +128,9 @@ interface ViewportCanvasProps {
   onDraftHudUpdate: (info: DraftHudInfo) => void;
   onStatsUpdate: (stats: SceneStats) => void;
   onAdvanceSunTime: (dtHours: number) => void;
+  initialCameraPose?: CameraPose;
   onCameraOrientation?: (q: [number, number, number, number]) => void;
+  onCameraIdle?: (pose: CameraPose) => void;
   onContextMenu?: (
     clientX: number,
     clientY: number,
@@ -302,25 +307,25 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       const hemiLight = new THREE.HemisphereLight(0xd6d2ca, 0x34322e, 0.78);
       scene.add(hemiLight);
 
-      const keyLight = new THREE.DirectionalLight(0xfff1dc, 2.2);
-      keyLight.position.set(16, 24, 15);
+      const keyLight = new THREE.DirectionalLight(0xfff5e6, 2.3);
+      keyLight.position.set(16, 28, 15);
       keyLight.castShadow = !isSoftwareGl;
-      keyLight.shadow.mapSize.width = 1024;
-      keyLight.shadow.mapSize.height = 1024;
-      keyLight.shadow.camera.near = 1;
-      keyLight.shadow.camera.far = 92;
-      const d = 26;
+      keyLight.shadow.mapSize.width = isSoftwareGl ? 1024 : 2048;
+      keyLight.shadow.mapSize.height = isSoftwareGl ? 1024 : 2048;
+      keyLight.shadow.camera.near = 2;
+      keyLight.shadow.camera.far = 130;
+      const d = 32;
       keyLight.shadow.camera.left = -d;
       keyLight.shadow.camera.right = d;
       keyLight.shadow.camera.top = d;
       keyLight.shadow.camera.bottom = -d;
-      keyLight.shadow.bias = -0.0005;
-      keyLight.shadow.normalBias = 0.02;
+      keyLight.shadow.bias = -0.00035;
+      keyLight.shadow.normalBias = 0.024;
       keyLight.shadow.radius = 2.5;
       scene.add(keyLight);
 
-      const rimLight = new THREE.DirectionalLight(0xd4d0c8, 0.55);
-      rimLight.position.set(-16, 12, -16);
+      const rimLight = new THREE.DirectionalLight(0xa4c8ee, 0.45);
+      rimLight.position.set(-18, 14, -18);
       scene.add(rimLight);
 
       const skyDome = createSkyDomeMesh();
@@ -333,12 +338,13 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       scene.add(interiorLightsGroup);
 
       const shadowGround = new THREE.Mesh(
-        new THREE.PlaneGeometry(100, 100),
-        new THREE.ShadowMaterial({ opacity: 0.34 }),
+        new THREE.PlaneGeometry(110, 110),
+        new THREE.ShadowMaterial({ opacity: 0.36 }),
       );
       shadowGround.rotation.x = -Math.PI / 2;
-      shadowGround.position.y = -0.008;
+      shadowGround.position.y = -0.004;
       shadowGround.receiveShadow = true;
+      shadowGround.visible = !propsRef.current.terrainConfig.enabled;
       scene.add(shadowGround);
 
       // Blender-style neutral grid (updated dynamically for dark/light themes)
@@ -482,6 +488,29 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       controls.minDistance = 1.2;
       controls.maxPolarAngle = Math.PI * 0.96;
       controls.target.set(0, 3.2, 0);
+      const initPose = propsRef.current.initialCameraPose;
+      if (
+        initPose &&
+        Number.isFinite(initPose.position.x) &&
+        Number.isFinite(initPose.position.y) &&
+        Number.isFinite(initPose.position.z) &&
+        Number.isFinite(initPose.target.x) &&
+        Number.isFinite(initPose.target.y) &&
+        Number.isFinite(initPose.target.z)
+      ) {
+        perspCam.position.set(
+          initPose.position.x,
+          initPose.position.y,
+          initPose.position.z,
+        );
+        orthoCam.position.copy(perspCam.position);
+        controls.target.set(
+          initPose.target.x,
+          initPose.target.y,
+          initPose.target.z,
+        );
+        controls.update();
+      }
       controls.touches = {
         ONE: THREE.TOUCH.ROTATE,
         TWO: THREE.TOUCH.DOLLY_PAN,
@@ -503,6 +532,13 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       let lastTime = performance.now();
       let simElapsed = 0;
       let simLastTick = performance.now();
+      let simHour = propsRef.current.sunConfig.timeOfDay;
+      let pendingUiHourDelta = 0;
+      let lastUiSyncTime = performance.now();
+      let lastShadowHour = simHour;
+      let lastShadowTick = 0;
+      let lastWaterTick = 0;
+      let cloudDrift = 0;
 
       let camAnimActive = false;
       const camTargetPos = new THREE.Vector3();
@@ -960,33 +996,72 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       let waterMeshRef: THREE.Mesh | null = null;
 
       const simTick = () => {
-        const { sunConfig, terrainConfig, onAdvanceSunTime } = propsRef.current;
+        const { sunConfig, terrainConfig, cadSettings, onAdvanceSunTime } =
+          propsRef.current;
         const needSim =
           sunConfig.playing ||
           (terrainConfig.enabled && terrainConfig.waterEnabled);
 
         if (!needSim) {
+          if (pendingUiHourDelta > 0.001) {
+            onAdvanceSunTime(pendingUiHourDelta);
+            pendingUiHourDelta = 0;
+          }
           simLoopRunning = false;
           requestRender();
           return;
         }
 
         const now = performance.now();
-        const dt = Math.min(0.15, Math.max(0.001, (now - simLastTick) / 1000));
+        const dt = Math.min(0.12, Math.max(0.001, (now - simLastTick) / 1000));
         simLastTick = now;
         simElapsed += dt;
+        const perf = cadSettings.performanceMode || 'auto';
 
         if (sunConfig.playing) {
-          onAdvanceSunTime(dt * sunConfig.speed);
+          const stepHours = dt * sunConfig.speed;
+          simHour += stepHours;
+          if (simHour > 21.5) simHour = 5.5 + (simHour - 21.5);
+          if (simHour < 5.5) simHour = 5.5;
+          cloudDrift = (cloudDrift + dt * 0.012 * Math.max(0.4, sunConfig.speed)) % 100;
+
+          const allowShadowRefresh =
+            !isSoftwareGl &&
+            perf !== 'low' &&
+            sunConfig.shadowsEnabled &&
+            (Math.abs(simHour - lastShadowHour) >= 0.04 ||
+              now - lastShadowTick >= 33);
+
+          applySolarRig(
+            { ...sunConfig, timeOfDay: simHour },
+            allowShadowRefresh,
+          );
+          if (allowShadowRefresh) {
+            lastShadowHour = simHour;
+            lastShadowTick = now;
+          }
+
+          pendingUiHourDelta += stepHours;
+          if (now - lastUiSyncTime >= 150) {
+            onAdvanceSunTime(pendingUiHourDelta);
+            pendingUiHourDelta = 0;
+            lastUiSyncTime = now;
+          }
         }
 
         if (waterMeshRef && terrainConfig.enabled && terrainConfig.waterEnabled) {
-          updateWaterWaves(waterMeshRef, simElapsed);
+          const waterInterval = isSoftwareGl || perf === 'low' ? 65 : 16;
+          if (now - lastWaterTick >= waterInterval) {
+            updateWaterWaves(waterMeshRef, simElapsed);
+            lastWaterTick = now;
+          }
         }
 
         controls.update();
         renderScene();
-        updateProjectedMeasurements();
+        if (propsRef.current.measurements.length > 0) {
+          updateProjectedMeasurements();
+        }
 
         if (isSoftwareGl) {
           const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -999,12 +1074,12 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
                 simFrameId = window.setTimeout(poll, 5);
               } else {
                 gl.deleteSync(sync);
-                simFrameId = window.setTimeout(simTick, 80);
+                simFrameId = window.setTimeout(simTick, 70);
               }
             };
             simFrameId = window.setTimeout(poll, 5);
           } else {
-            simFrameId = window.setTimeout(simTick, 80);
+            simFrameId = window.setTimeout(simTick, 70);
           }
         } else {
           simFrameId = requestAnimationFrame(simTick);
@@ -1018,7 +1093,10 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           (terrainConfig.enabled && terrainConfig.waterEnabled);
         if (needSim && !simLoopRunning) {
           simLoopRunning = true;
+          simHour = sunConfig.timeOfDay;
+          pendingUiHourDelta = 0;
           simLastTick = performance.now();
+          lastUiSyncTime = simLastTick;
           if (isSoftwareGl) {
             simFrameId = window.setTimeout(simTick, 40);
           } else {
@@ -1028,6 +1106,10 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           simLoopRunning = false;
           cancelAnimationFrame(simFrameId);
           clearTimeout(simFrameId);
+          if (pendingUiHourDelta > 0.001) {
+            propsRef.current.onAdvanceSunTime(pendingUiHourDelta);
+            pendingUiHourDelta = 0;
+          }
         }
       };
 
@@ -1056,10 +1138,29 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         requestRender();
       };
 
+      let camIdleTimer: number | null = null;
       controls.addEventListener('start', () => {
         camAnimActive = false;
       });
-      controls.addEventListener('change', requestRender);
+      controls.addEventListener('change', () => {
+        requestRender();
+        if (camIdleTimer !== null) window.clearTimeout(camIdleTimer);
+        camIdleTimer = window.setTimeout(() => {
+          camIdleTimer = null;
+          propsRef.current.onCameraIdle?.({
+            position: {
+              x: Number(activeCam.position.x.toFixed(3)),
+              y: Number(activeCam.position.y.toFixed(3)),
+              z: Number(activeCam.position.z.toFixed(3)),
+            },
+            target: {
+              x: Number(controls.target.x.toFixed(3)),
+              y: Number(controls.target.y.toFixed(3)),
+              z: Number(controls.target.z.toFixed(3)),
+            },
+          });
+        }, 350);
+      });
 
       const objectMap = new Map<string, THREE.Group>();
       const objectSignatures = new Map<string, string>();
@@ -1210,6 +1311,16 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           !isSoftwareGl && perf !== 'low' && sunConfig.shadowsEnabled;
         renderer.shadowMap.enabled = allowShadows;
         keyLight.castShadow = allowShadows;
+
+        const targetShadowRes = perf === 'auto' && !isSoftwareGl ? 2048 : 1024;
+        if (keyLight.shadow.mapSize.width !== targetShadowRes) {
+          keyLight.shadow.mapSize.set(targetShadowRes, targetShadowRes);
+          if (keyLight.shadow.map) {
+            keyLight.shadow.map.dispose();
+            keyLight.shadow.map = null;
+          }
+        }
+
         controls.enableDamping = !isSoftwareGl && perf !== 'low';
         renderer.shadowMap.needsUpdate = true;
 
@@ -1244,46 +1355,79 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         }
       };
 
-      const updateEnvironmentAndSection = () => {
-        const { sunConfig, theme, cadSettings } = propsRef.current;
-        const solar = computeSolarState(sunConfig);
+      const applySolarRig = (
+        sunCfg: typeof propsRef.current.sunConfig,
+        refreshShadows = true,
+      ) => {
+        const { theme, cadSettings } = propsRef.current;
+        const solar = computeSolarState(sunCfg);
         const perf = cadSettings.performanceMode || 'auto';
         const allowShadows =
-          !isSoftwareGl && perf !== 'low' && sunConfig.shadowsEnabled;
+          !isSoftwareGl && perf !== 'low' && sunCfg.shadowsEnabled;
 
-        renderer.toneMappingExposure = sunConfig.exposure;
-        scene.environmentIntensity = sunConfig.envIntensity;
+        renderer.toneMappingExposure = sunCfg.exposure;
+        scene.environmentIntensity = sunCfg.envIntensity * solar.envScale;
 
         keyLight.position.copy(solar.position);
         keyLight.color.copy(solar.sunColor);
         keyLight.intensity = solar.sunIntensity;
         keyLight.castShadow = allowShadows;
-        keyLight.shadow.radius = sunConfig.shadowSoftness;
+        keyLight.shadow.radius = sunCfg.shadowSoftness;
+
+        // Dynamic sky counter-fill opposing the key direction
+        rimLight.position.set(
+          -solar.sunDirection.x * 26,
+          14,
+          -solar.sunDirection.z * 26,
+        );
+        rimLight.color.copy(solar.rimColor);
+        rimLight.intensity = solar.rimIntensity;
 
         hemiLight.color.copy(solar.skyColor);
         hemiLight.groundColor.copy(solar.groundBounceColor);
         hemiLight.intensity = solar.hemiIntensity;
 
-        const bgColor = sunConfig.skyAtmosphere
+        const bgColor = sunCfg.skyAtmosphere
           ? solar.backgroundColor
           : new THREE.Color(theme === 'light' ? 0xe7e7e5 : 0x1d1d1d);
         scene.background = bgColor;
-        sceneFog.color.copy(bgColor);
+        sceneFog.color.copy(sunCfg.skyAtmosphere ? solar.horizonColor : bgColor);
+        sceneFog.density =
+          sunCfg.skyAtmosphere ? solar.fogDensity : theme === 'light' ? 0.0012 : 0.002;
 
-        updateSkyDome(skyDome, solar, sunConfig.skyAtmosphere);
-        updateSunGizmo(sunGizmo, sunConfig, solar, activeCam.position);
+        updateSkyDome(skyDome, solar, sunCfg.skyAtmosphere, cloudDrift);
+        updateSunGizmo(sunGizmo, sunCfg, solar, activeCam.position);
 
-        const duskBoost = THREE.MathUtils.lerp(1.5, 0.75, solar.dayFactor);
+        const duskBoost = THREE.MathUtils.lerp(1.65, 0.55, solar.dayFactor);
         const practicalIntensity =
-          6.5 * sunConfig.interiorLightIntensity * duskBoost;
+          6.5 * sunCfg.interiorLightIntensity * duskBoost;
         for (const light of interiorLightsGroup.children) {
           if ((light as THREE.PointLight).isPointLight) {
             (light as THREE.PointLight).intensity = practicalIntensity;
           }
         }
 
-        renderer.shadowMap.needsUpdate = true;
-        requestRender();
+        if (refreshShadows && allowShadows) {
+          renderer.shadowMap.needsUpdate = true;
+        }
+      };
+
+      const updateEnvironmentAndSection = () => {
+        const { sunConfig } = propsRef.current;
+        // Sync local simHour only when user scrubbed/clicked a preset or paused
+        if (
+          !sunConfig.playing ||
+          Math.abs(sunConfig.timeOfDay - simHour) > 0.45
+        ) {
+          simHour = sunConfig.timeOfDay;
+        }
+        applySolarRig(
+          sunConfig.playing ? { ...sunConfig, timeOfDay: simHour } : sunConfig,
+          !sunConfig.playing,
+        );
+        if (!sunConfig.playing) {
+          requestRender();
+        }
       };
 
       const updateSectionHelper = () => {
@@ -1339,6 +1483,9 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           disposeObjectTree(ch);
         }
         waterMeshRef = null;
+
+        // Avoid double-shadow overlap & z-fighting when 3D terrain mesh is active
+        shadowGround.visible = !propsRef.current.terrainConfig.enabled;
 
         const clippingPlanes = getActiveClippingPlanes();
         const { group, waterMesh } = buildTerrainGroup(
@@ -1599,14 +1746,14 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           interiorLightsGroup.remove(l);
         }
         const solar = computeSolarState(propsRef.current.sunConfig);
-        const duskBoost = THREE.MathUtils.lerp(1.5, 0.75, solar.dayFactor);
+        const duskBoost = THREE.MathUtils.lerp(1.65, 0.55, solar.dayFactor);
         const practicalIntensity =
           6.5 * propsRef.current.sunConfig.interiorLightIntensity * duskBoost;
 
         sceneContentGroup.updateMatrixWorld(true);
         let lightCount = 0;
         sceneContentGroup.traverse((child) => {
-          if (lightCount >= 4) return;
+          if (lightCount >= 6) return;
           if (child.userData?.practicalLightAnchor && child.visible) {
             let vis = true;
             let p: THREE.Object3D | null = child;
@@ -2528,6 +2675,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         clearTimeout(frameId);
         cancelAnimationFrame(simFrameId);
         clearTimeout(simFrameId);
+        if (camIdleTimer !== null) window.clearTimeout(camIdleTimer);
         simLoopRunning = false;
         resizeObserver.disconnect();
         window.removeEventListener('resize', handleResize);
@@ -2759,6 +2907,35 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         } else if (preset === 'iso') {
           eng.animateCameraTo(new THREE.Vector3(22, 19, 22), target);
         }
+      },
+      getCameraPose: () => {
+        const eng = engineRef.current;
+        if (!eng) return null;
+        return {
+          position: {
+            x: Number(eng.activeCam.position.x.toFixed(3)),
+            y: Number(eng.activeCam.position.y.toFixed(3)),
+            z: Number(eng.activeCam.position.z.toFixed(3)),
+          },
+          target: {
+            x: Number(eng.controls.target.x.toFixed(3)),
+            y: Number(eng.controls.target.y.toFixed(3)),
+            z: Number(eng.controls.target.z.toFixed(3)),
+          },
+        };
+      },
+      setCameraPose: (pose: CameraPose) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        eng.perspCam.position.set(
+          pose.position.x,
+          pose.position.y,
+          pose.position.z,
+        );
+        eng.orthoCam.position.copy(eng.perspCam.position);
+        eng.controls.target.set(pose.target.x, pose.target.y, pose.target.z);
+        eng.controls.update();
+        eng.requestRender();
       },
       orbitByDelta: (dx: number, dy: number) => {
         engineRef.current?.orbitByDelta(dx, dy);

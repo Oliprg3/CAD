@@ -169,6 +169,13 @@ export const BottomDock: React.FC<BottomDockProps> = ({
                 ['floor_lamp', 'Floor Lamp'],
                 ['rug', 'Woven Rug'],
                 ['indoor_plant', 'Indoor Tree'],
+                ['road_segment', 'Asphalt Road'],
+                ['road_intersection', 'Crosswalk'],
+                ['tree', 'Tree'],
+                ['person', 'Person'],
+                ['car', 'Sedan EV'],
+                ['street_lamp', 'Street Lamp'],
+                ['park_bench', 'Plaza Bench'],
                 ['gear', 'Spur Gear'],
                 ['box', 'Cube'],
               ] as Array<[ObjectKind, string]>

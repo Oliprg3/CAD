@@ -105,6 +105,13 @@ export type ObjectKind =
   | 'mep_duct'
   | 'railing'
   | 'studio_light'
+  | 'road_segment'
+  | 'road_intersection'
+  | 'tree'
+  | 'person'
+  | 'car'
+  | 'street_lamp'
+  | 'park_bench'
   | 'extruded_cad'
   | 'custom_mesh';
 
@@ -119,6 +126,11 @@ export interface Vec3Tuple {
   x: number;
   y: number;
   z: number;
+}
+
+export interface CameraPose {
+  position: Vec3Tuple;
+  target: Vec3Tuple;
 }
 
 export interface CustomMeshPayload {
@@ -234,6 +246,7 @@ export interface CadSettings {
 
 export type ScenePresetId =
   | 'complex'
+  | 'empty_land'
   | 'interior'
   | 'tower'
   | 'pavilion'
@@ -281,6 +294,12 @@ export interface ProjectRecord {
   terrainConfig: TerrainConfig;
   sunConfig: SunSimulationConfig;
   cadSettings: CadSettings;
+  measurements?: MeasurementLine[];
+  shadingMode?: ShadingMode;
+  workspaceMode?: WorkspaceMode;
+  layoutPreset?: WorkspaceLayoutPreset;
+  selectedId?: string | null;
+  cameraPose?: CameraPose;
   snapshots: ProjectVersionSnapshot[];
 }
 
